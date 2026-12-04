@@ -1,3 +1,7 @@
 [workspace]
-members = ["backend", "sessions"]
+members = ["backend", "sessions", "desktop/gpui-app", "sfu-spike"]
 resolver = "2"
+
+# GPUI arrastra xattr 0.2.3, que usa libc::ENOATTR (ausente en Linux con libc 0.2.190).
+[patch.crates-io]
+xattr = { path = "desktop/gpui-app/patches/xattr" }

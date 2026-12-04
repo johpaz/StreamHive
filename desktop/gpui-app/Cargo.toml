@@ -1,0 +1,17 @@
+[package]
+name = "streamhive-gpui"
+version = "0.0.1"
+edition = "2021"
+publish = false
+license = "MIT"
+
+# Fase 0 (spike): comprobar GPUI en Linux/Windows antes de portar pantallas.
+[dependencies]
+gpui = "=0.2.2"
+livekit = { version = "=0.12.2", default-features = false, features = ["tokio", "rustls-tls-webpki-roots"] }
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
+futures = "0.3"
+image = { version = "0.25", default-features = false }
+smallvec = "1"
+nokhwa = { version = "=0.10.11", features = ["input-v4l"] }
+cpal = "=0.18.2"
