@@ -1,5 +1,7 @@
 //! Suscriptor nativo del SFU: str0m para el transporte y `vp8-decoder` (Rust puro) para el video.
 //! `spawn` corre en un hilo propio y entrega el último frame decodificado en BGRA por un canal.
+pub mod publish;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, UdpSocket};
@@ -21,7 +23,7 @@ pub struct Frame {
 }
 
 /// POST HTTP/1.1 mínimo, sin dependencias: devuelve el cuerpo de la respuesta.
-fn post(addr: &str, body: &[u8]) -> std::io::Result<Vec<u8>> {
+pub(crate) fn post(addr: &str, body: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut s = TcpStream::connect_timeout(&addr.parse().map_err(std::io::Error::other)?, Duration::from_secs(5))?;
     write!(s, "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
     s.write_all(body)?;

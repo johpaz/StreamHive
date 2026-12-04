@@ -10,3 +10,4 @@ description = "Cliente suscriptor nativo (str0m + decodificador VP8 en Rust puro
 str0m = "=0.26.0"
 serde_json = "1"
 vp8-decoder = "=0.1.3"
+vp8-encoder = "=0.1.3"
