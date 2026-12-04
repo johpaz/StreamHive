@@ -30,16 +30,25 @@ impl Render for Spike {
 }
 
 fn main() {
-    // Sin LIVEKIT_URL/LIVEKIT_TOKEN la ventana abre igual, solo sin video.
-    let rx = match (std::env::var("LIVEKIT_URL"), std::env::var("LIVEKIT_TOKEN")) {
-        (Ok(url), Ok(token)) => Some(video::spawn_receiver(url, token)),
-        _ => None,
-    };
-    let status = if rx.is_some() {
-        "Conectando a LiveKit…".to_string()
+    // Fuente de video: SFU propio (SFU_URL=host:puerto) o LiveKit (LIVEKIT_URL + LIVEKIT_TOKEN).
+    // Sin ninguna, la ventana abre igual, solo sin video. Ambas entregan (ancho, alto, BGRA).
+    type Next = Box<dyn FnMut() -> Option<(u32, u32, Vec<u8>)> + Send>;
+    let (next, status): (Option<Next>, &str) = if let Ok(addr) = std::env::var("SFU_URL") {
+        let rx = streamhive_sfu_client::spawn(addr, Some(Duration::from_secs(2)));
+        let f: Next = Box::new(move || {
+            std::iter::from_fn(|| rx.try_recv().ok()).last().map(|f| (f.width, f.height, f.bgra))
+        });
+        (Some(f), "Conectando al SFU de StreamHive…")
+    } else if let (Ok(url), Ok(token)) = (std::env::var("LIVEKIT_URL"), std::env::var("LIVEKIT_TOKEN")) {
+        let rx = video::spawn_receiver(url, token);
+        let f: Next = Box::new(move || {
+            std::iter::from_fn(|| rx.try_recv().ok()).last().map(|f| (f.width, f.height, f.data))
+        });
+        (Some(f), "Conectando a LiveKit…")
     } else {
-        "Define LIVEKIT_URL y LIVEKIT_TOKEN para recibir video".to_string()
+        (None, "Define SFU_URL, o LIVEKIT_URL y LIVEKIT_TOKEN, para recibir video")
     };
+    let status = status.to_string();
     Application::new().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(960.), px(540.)), cx);
         let mut handle = None;
@@ -52,12 +61,12 @@ fn main() {
             },
         )
         .expect("no se pudo abrir la ventana");
-        if let (Some(rx), Some(view)) = (rx, handle) {
+        if let (Some(mut next), Some(view)) = (next, handle) {
             cx.spawn(async move |cx| loop {
                 cx.background_executor().timer(Duration::from_millis(8)).await;
                 // Se queda con el frame más reciente.
-                let Some(latest) = std::iter::from_fn(|| rx.try_recv().ok()).last() else { continue };
-                let Some(buf) = image::RgbaImage::from_raw(latest.width, latest.height, latest.data) else { continue };
+                let Some((w, h, data)) = next() else { continue };
+                let Some(buf) = image::RgbaImage::from_raw(w, h, data) else { continue };
                 let render = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
                 if view.update(cx, |s, cx| { s.frame = Some(render); cx.notify(); }).is_err() {
                     break;

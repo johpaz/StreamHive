@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use rouille::Server;
 use rouille::{Request, Response};
+use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::{ChannelData, ChannelId};
 use str0m::crypto::from_feature_flags;
@@ -77,10 +78,14 @@ fn web_request(request: &Request, addr: SocketAddr, tx: SyncSender<Rtc>) -> Resp
 
     let offer: SdpOffer = serde_json::from_reader(&mut data).expect("serialized offer");
     let mut rtc = Rtc::builder()
+        .enable_bwe(Some(Bitrate::kbps(500)))
         // Uncomment this to see statistics
         // .set_stats_interval(Some(Duration::from_secs(1)))
         // .set_ice_lite(true)
         .build(Instant::now());
+
+    // Mínimo para sostener la capa baja; deseado = capa alta. Permite sondear la capacidad real.
+    rtc.bwe().set_bitrate(Bitrate::kbps(400), Bitrate::kbps(2500));
 
     // Add the shared UDP socket as a host candidate
     let candidate = Candidate::host(addr, "udp").expect("a host candidate");
@@ -266,6 +271,13 @@ struct Client {
     tracks_in: Vec<TrackInEntry>,
     tracks_out: Vec<TrackOut>,
     chosen_rid: Option<Rid>,
+    /// Capa simulcast que este suscriptor quiere recibir ("h", "m" o "l").
+    want_rid: Rid,
+    /// Si es true, la capa se elige sola según el ancho de banda estimado hacia este suscriptor.
+    auto_layer: bool,
+    /// Desde cuándo el estimado supera el umbral de subida (histéresis).
+    up_since: Option<Instant>,
+    last_bwe_log: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +343,10 @@ impl Client {
             tracks_in: vec![],
             tracks_out: vec![],
             chosen_rid: None,
+            want_rid: "h".into(),
+            auto_layer: true,
+            up_since: None,
+            last_bwe_log: None,
         }
     }
 
@@ -401,6 +417,13 @@ impl Client {
                 Event::MediaIngressStats(data) => {
                     info!("{:?}", data);
                     Propagated::Noop
+                }
+                Event::EgressBitrateEstimate(kind) => {
+                    let est = match kind {
+                        BweKind::Twcc { estimate, .. } | BweKind::Remb { estimate, .. } => estimate.as_u64(),
+                        _ => return Propagated::Noop,
+                    };
+                    self.on_bandwidth_estimate(est)
                 }
                 Event::MediaEgressStats(data) => {
                     info!("{:?}", data);
@@ -549,12 +572,90 @@ impl Client {
     }
 
     fn handle_channel_data(&mut self, d: ChannelData) -> Propagated {
+        // Mensaje de control del suscriptor: "layer:h" | "layer:m" | "layer:l".
+        if let Some(name) = d.data.strip_prefix(b"layer:") {
+            return match std::str::from_utf8(name).map(str::trim) {
+                Ok("auto") => {
+                    self.auto_layer = true;
+                    Propagated::Noop
+                }
+                Ok(n @ ("h" | "m" | "l")) => {
+                    self.auto_layer = false;
+                    self.switch_layer(n.into())
+                }
+                _ => Propagated::Noop,
+            };
+        }
         if let Ok(offer) = serde_json::from_slice::<'_, SdpOffer>(&d.data) {
             self.handle_offer(offer);
         } else if let Ok(answer) = serde_json::from_slice::<'_, SdpAnswer>(&d.data) {
             self.handle_answer(answer);
         }
 
+        Propagated::Noop
+    }
+
+    /// Elige la capa según el ancho de banda estimado. Baja de inmediato; sube solo si el
+    /// estimado se mantiene por encima del umbral durante `UP_HOLD` (evita oscilar).
+    fn on_bandwidth_estimate(&mut self, mut bps: u64) -> Propagated {
+        // Solo pruebas: simula un enlace limitado (SFU_BWE_CAP_KBPS=<kbps>).
+        if let Some(cap) = std::env::var("SFU_BWE_CAP_KBPS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            bps = bps.min(cap * 1000);
+        }
+        let now = Instant::now();
+        if self.last_bwe_log.map(|t| now - t >= Duration::from_secs(5)).unwrap_or(true) {
+            info!("Client ({}) BWE {} kbps, capa {:?}, auto={}", *self.id, bps / 1000, self.want_rid, self.auto_layer);
+            self.last_bwe_log = Some(now);
+        }
+        if !self.auto_layer {
+            return Propagated::Noop;
+        }
+        // Histéresis: baja bajo DOWN_BELOW; sube tras UP_HOLD seguidos por encima de UP_ABOVE.
+        // El contador de subida solo se reinicia si el estimado cae bajo UP_RESET_BELOW, así
+        // las pequeñas oscilaciones del estimador no impiden subir.
+        const DOWN_BELOW: u64 = 1_200_000;
+        const UP_RESET_BELOW: u64 = 1_500_000;
+        const UP_ABOVE: u64 = 2_000_000;
+        const UP_HOLD: Duration = Duration::from_secs(5);
+        let low: Rid = "l".into();
+        let high: Rid = "h".into();
+        if bps < DOWN_BELOW {
+            self.up_since = None;
+            if self.want_rid == high {
+                return self.switch_layer(low);
+            }
+        } else if self.want_rid == low {
+            if bps > UP_ABOVE {
+                self.up_since.get_or_insert(now);
+            } else if bps < UP_RESET_BELOW {
+                self.up_since = None;
+            }
+            if self.up_since.map(|t| now - t >= UP_HOLD).unwrap_or(false) {
+                self.up_since = None;
+                return self.switch_layer(high);
+            }
+        }
+        Propagated::Noop
+    }
+
+    /// Cambia la capa simulcast reenviada a este suscriptor y pide un keyframe de la nueva capa
+    /// al publicador, para que el decodificador pueda empezar a mostrarla de inmediato.
+    fn switch_layer(&mut self, rid: Rid) -> Propagated {
+        if self.want_rid == rid {
+            return Propagated::Noop;
+        }
+        info!("Client ({}) cambia a la capa {:?}", *self.id, rid);
+        self.want_rid = rid;
+        for track_out in &self.tracks_out {
+            let (Some(mid), Some(track_in)) = (track_out.mid(), track_out.track_in.upgrade()) else {
+                continue;
+            };
+            if track_in.kind != MediaKind::Video {
+                continue;
+            }
+            let req = KeyframeRequest { mid, rid: Some(rid), kind: KeyframeRequestKind::Pli };
+            return Propagated::KeyframeRequest(self.id, req, track_in.origin, track_in.mid);
+        }
         Propagated::Noop
     }
 
@@ -632,7 +733,7 @@ impl Client {
             return;
         };
 
-        if data.rid.is_some() && data.rid != Some("h".into()) {
+        if data.rid.is_some() && data.rid != Some(self.want_rid) {
             // This is where we plug in a selection strategy for simulcast. For
             // now either let rid=None through (which would be no simulcast layers)
             // or "h" if we have simulcast (see commented out code in chat.html).

@@ -1,0 +1,12 @@
+[package]
+name = "streamhive-sfu-client"
+version = "0.0.1"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Cliente suscriptor nativo (str0m + decodificador VP8 en Rust puro) para el SFU de StreamHive"
+
+[dependencies]
+str0m = "=0.26.0"
+serde_json = "1"
+vp8-decoder = "=0.1.3"

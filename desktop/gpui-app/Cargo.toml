@@ -15,3 +15,4 @@ image = { version = "0.25", default-features = false }
 smallvec = "1"
 nokhwa = { version = "=0.10.11", features = ["input-v4l"] }
 cpal = "=0.18.2"
+streamhive-sfu-client = { path = "../../sfu-client" }
