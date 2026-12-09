@@ -1,0 +1,349 @@
+//! Arranque del backend local (lo que hace `desktop/electron/main.js`): secretos persistentes,
+//! puerto libre, backend como proceso hijo con un token de entrada nuevo en cada arranque, y cierre
+//! del hijo al salir. LiveKit y el motor de medios llegan con la Fase 3.
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::process::{Child, Command};
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Secrets {
+    pub admin_password: String,
+    pub session_secret: String,
+    pub master_key: String,
+    pub livekit_key: String,
+    pub livekit_secret: String,
+}
+
+fn random(bytes: usize) -> Vec<u8> {
+    let mut b = vec![0u8; bytes];
+    getrandom::fill(&mut b).expect("sin fuente de aleatoriedad del sistema");
+    b
+}
+fn hex(bytes: usize) -> String {
+    random(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Lee los secretos de `dir/secrets.json` o los crea (solo lectura/escritura del dueño).
+/// Se conservan entre arranques: la clave maestra cifra las claves de transmisión guardadas.
+pub fn secrets(dir: &Path) -> std::io::Result<Secrets> {
+    let file = dir.join("secrets.json");
+    if let Ok(text) = std::fs::read_to_string(&file) {
+        if let Ok(s) = serde_json::from_str::<Secrets>(&text) {
+            return Ok(s);
+        }
+    }
+    use base64::Engine;
+    let s = Secrets {
+        admin_password: hex(10),
+        session_secret: hex(32),
+        master_key: base64::engine::general_purpose::STANDARD.encode(random(32)),
+        livekit_key: format!("sh{}", hex(6)),
+        livekit_secret: hex(32),
+    };
+    std::fs::create_dir_all(dir)?;
+    write_private(&file, serde_json::to_string(&s).expect("serializar").as_bytes())?;
+    Ok(s)
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(path)?.write_all(bytes)
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+}
+/// Carpeta de datos de la app (base de datos, secretos, archivos).
+pub fn data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("STREAMHIVE_DATA") {
+        return d.into();
+    }
+    if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(home).join("StreamHive")
+    } else if cfg!(target_os = "macos") {
+        home().join("Library/Application Support/StreamHive")
+    } else {
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/share")).join("streamhive")
+    }
+}
+/// Carpeta predeterminada de las grabaciones.
+pub fn recordings_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("STREAMHIVE_RECORDINGS") {
+        return d.into();
+    }
+    home().join(if cfg!(target_os = "macos") { "Movies" } else { "Videos" }).join("StreamHive")
+}
+
+/// El binario del backend: `STREAMHIVE_BACKEND_BIN`, o `streamhive` junto a este ejecutable.
+pub fn backend_bin() -> PathBuf {
+    if let Some(p) = std::env::var_os("STREAMHIVE_BACKEND_BIN") {
+        return p.into();
+    }
+    let name = if cfg!(windows) { "streamhive.exe" } else { "streamhive" };
+    std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(name))).unwrap_or_else(|| name.into())
+}
+
+/// Backend en marcha. Al soltarlo (o al cerrar la app) el proceso hijo se termina.
+pub struct Backend {
+    pub base: String,
+    /// Token de entrada sin clave; solo vale para este arranque.
+    pub token: String,
+    /// Puerto de señalización de LiveKit, si se pudo lanzar (sin él no hay medios en vivo).
+    pub livekit_port: Option<u16>,
+    _child: Child,
+    _livekit: Option<Child>,
+}
+
+pub struct Options {
+    pub bin: PathBuf,
+    pub data: PathBuf,
+    pub recordings: PathBuf,
+    /// Binario de `livekit-server`; sin él el backend arranca pero no hay audio ni video.
+    pub livekit: Option<PathBuf>,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self { bin: backend_bin(), data: data_dir(), recordings: recordings_dir(), livekit: livekit_bin() }
+    }
+}
+
+/// `STREAMHIVE_LIVEKIT_BIN`, `livekit-server` junto al ejecutable, o `runtime/bin/livekit-server`
+/// subiendo desde el ejecutable (el árbol de desarrollo, donde lo instala `scripts/install-livekit.mjs`).
+pub fn livekit_bin() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("STREAMHIVE_LIVEKIT_BIN") {
+        return Some(p.into());
+    }
+    let name = if cfg!(windows) { "livekit-server.exe" } else { "livekit-server" };
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent();
+    for _ in 0..5 {
+        let d = dir?;
+        for candidate in [d.join(name), d.join("runtime/bin").join(name)] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// Un puerto base `p` con `p` (TCP, señalización), `p + 1` (TCP, ICE) y `p + 2` (UDP, medios) libres.
+fn media_port() -> Option<u16> {
+    (0..50u16).map(|i| 17880 + i * 3).find(|&p| {
+        std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() && std::net::TcpListener::bind(("127.0.0.1", p + 1)).is_ok() && std::net::UdpSocket::bind(("127.0.0.1", p + 2)).is_ok()
+    })
+}
+
+/// Si la app muere sin poder limpiar (señal, fallo), el kernel termina también al proceso hijo.
+/// Windows y macOS necesitan otro mecanismo (objeto de trabajo / vigilancia del padre): Fase 6.
+pub fn die_with_parent(command: &mut Command, signal: i32) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        command.pre_exec(move || {
+            // SAFETY: solo llama a prctl, que es seguro entre fork y exec.
+            if libc::prctl(libc::PR_SET_PDEATHSIG, signal) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (command, signal);
+}
+
+fn free_port() -> std::io::Result<u16> {
+    Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
+}
+
+async fn healthy(port: u16) -> bool {
+    http_ok(port, "/healthz").await
+}
+async fn http_ok(port: u16, path: &str) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Ok(mut s) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else { return false };
+    if s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).await.is_err() {
+        return false;
+    }
+    let mut body = String::new();
+    s.read_to_string(&mut body).await.is_ok() && body.starts_with("HTTP/1.1 200")
+}
+
+/// Lanza el backend y espera (hasta 20 s) a que responda. Si el proceso muere antes, el error
+/// dice cómo terminó.
+pub async fn start(o: Options) -> Result<Backend, String> {
+    std::fs::create_dir_all(&o.data).and_then(|_| std::fs::create_dir_all(&o.recordings)).map_err(|e| format!("No se pudieron crear las carpetas de datos: {e}"))?;
+    let sec = secrets(&o.data).map_err(|e| format!("No se pudieron guardar los secretos: {e}"))?;
+    let port = match std::env::var("STREAMHIVE_PORT").ok().and_then(|p| p.parse().ok()) {
+        Some(p) => p,
+        None => free_port().map_err(|e| format!("No hay puertos libres: {e}"))?,
+    };
+    let base = format!("http://localhost:{port}");
+    let token = hex(32);
+    // LiveKit primero: el backend le habla por HTTP en cuanto arranca.
+    let (livekit, livekit_port) = match (&o.livekit, media_port()) {
+        (Some(bin), Some(p)) if bin.is_file() => {
+            let config = o.data.join("livekit.yaml");
+            std::fs::write(&config, format!("port: {p}\nbind_addresses:\n  - 127.0.0.1\nrtc:\n  tcp_port: {}\n  udp_port: {}\n  use_external_ip: false\nkeys:\n  {}: {}\n", p + 1, p + 2, sec.livekit_key, sec.livekit_secret)).map_err(|e| format!("No se pudo escribir la configuración de LiveKit: {e}"))?;
+            let mut lk = Command::new(bin);
+            lk.arg("--config").arg(&config).args(["--node-ip", "127.0.0.1"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+            // LiveKit no guarda estado y espera a vaciar sus salas con SIGTERM: se le mata directamente.
+            die_with_parent(&mut lk, 9 /* SIGKILL */);
+            let child = lk.spawn().map_err(|e| format!("No se pudo lanzar LiveKit ({}): {e}", bin.display()))?;
+            (Some(child), Some(p))
+        }
+        _ => (None, None),
+    };
+    let mut command = Command::new(&o.bin);
+    command
+        .env("ENGINE", "ffmpeg")
+        .env("DATA_DIR", &o.data)
+        .env("RECORDINGS_DIR", &o.recordings)
+        .env("LISTEN_ADDR", format!("127.0.0.1:{port}"))
+        .env("PUBLIC_ORIGIN", &base)
+        .env("RENDERER_URL", format!("{base}/render"))
+        .env("LIVEKIT_INTERNAL_URL", format!("http://127.0.0.1:{}", livekit_port.unwrap_or(1)))
+        .env("LIVEKIT_PUBLIC_URL", "auto")
+        .env("LIVEKIT_API_KEY", &sec.livekit_key)
+        .env("LIVEKIT_API_SECRET", &sec.livekit_secret)
+        .env("STREAMHIVE_APP_PID", std::process::id().to_string())
+        .env("ADMIN_PASSWORD", &sec.admin_password)
+        .env("SESSION_SECRET", &sec.session_secret)
+        .env("MASTER_KEY", &sec.master_key)
+        .env("DESKTOP_AUTOLOGIN_TOKEN", &token)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    die_with_parent(&mut command, 15 /* SIGTERM */);
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("No se pudo lanzar el backend ({}): {e}", o.bin.display()))?;
+    for _ in 0..80 {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("El backend terminó al arrancar ({status})"));
+        }
+        if healthy(port).await {
+            return Ok(Backend { base, token, livekit_port, _child: child, _livekit: livekit });
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Err("El backend no respondió a tiempo".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("streamhive-launcher-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn secrets_are_created_once_and_kept_between_runs() {
+        let dir = temp("secrets");
+        let a = secrets(&dir).unwrap();
+        let b = secrets(&dir).unwrap();
+        assert_eq!(a.master_key, b.master_key, "la clave maestra no puede cambiar: cifra los destinos guardados");
+        assert_eq!(a.session_secret, b.session_secret);
+        assert!(a.session_secret.len() >= 32, "el backend exige 32 caracteres como mínimo");
+        use base64::Engine;
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(&a.master_key).unwrap().len(), 32);
+        assert_ne!(a.session_secret, hex(32), "deben ser aleatorios");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_secrets_file_is_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("perms");
+        secrets(&dir).unwrap();
+        let mode = std::fs::metadata(dir.join("secrets.json")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_corrupt_secrets_file_is_replaced_not_trusted() {
+        let dir = temp("corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("secrets.json"), "{ roto").unwrap();
+        assert!(secrets(&dir).unwrap().session_secret.len() >= 32);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_missing_backend_binary_is_a_clear_error() {
+        let o = Options { bin: "/no/existe/streamhive".into(), data: temp("missing"), recordings: temp("missing-rec"), livekit: None };
+        let e = start(o).await.err().expect("debe fallar");
+        assert!(e.contains("No se pudo lanzar el backend"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_dies_at_startup_is_reported_not_waited_for() {
+        // `false` termina al instante con código 1: no hay que esperar los 20 s.
+        let o = Options { bin: "false".into(), data: temp("dies"), recordings: temp("dies-rec"), livekit: None };
+        let t = std::time::Instant::now();
+        let e = start(o).await.err().expect("debe fallar");
+        assert!(e.contains("terminó al arrancar"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Con el backend real: `STREAMHIVE_BIN=$PWD/target/debug/streamhive cargo test -p streamhive-studio -- --ignored`.
+    #[tokio::test]
+    #[ignore = "necesita STREAMHIVE_BIN"]
+    async fn the_real_backend_starts_and_accepts_its_token() {
+        let o = Options { bin: std::env::var("STREAMHIVE_BIN").expect("STREAMHIVE_BIN").into(), data: temp("real"), recordings: temp("real-rec"), livekit: livekit_bin() };
+        let (data, rec) = (o.data.clone(), o.recordings.clone());
+        let b = start(o).await.expect("arranque");
+        let c = streamhive_client::Client::new(&b.base).unwrap();
+        assert!(c.studio().await.is_err(), "sin entrar no hay sesión");
+        c.desktop_enter(&b.token).await.expect("el token de este arranque entra");
+        assert!(c.studio().await.is_ok());
+        let port = b.base.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+        let lk = b.livekit_port;
+        if livekit_bin().is_some() {
+            let p = lk.expect("hay binario de LiveKit: debe haberse lanzado");
+            let mut up = false;
+            for _ in 0..40 {
+                if http_ok(p, "/").await {
+                    up = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(up, "LiveKit debe responder en su puerto");
+        }
+        drop(b);
+        if let Some(p) = lk {
+            let mut gone = false;
+            for _ in 0..40 {
+                if !http_ok(p, "/").await {
+                    gone = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(gone, "LiveKit debe cerrarse con la app");
+        }
+        // Al soltar el Backend, el proceso hijo debe morir.
+        let mut gone = false;
+        for _ in 0..40 {
+            if !healthy(port).await {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(gone, "el backend debe cerrarse con la app");
+        let _ = std::fs::remove_dir_all(data);
+        let _ = std::fs::remove_dir_all(rec);
+    }
+}

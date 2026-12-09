@@ -1,6 +1,7 @@
 //! Publica al SFU de StreamHive desde Rust: cámara (nokhwa) o patrón sintético (SYNTH=1),
 //! codificada a VP8 con `vp8-encoder`. Sin navegador, sin libwebrtc.
 //! Uso: SFU_URL=127.0.0.1:3000 [SYNTH=1] [W=1280 H=720 FPS=30 BITRATE_KBPS=2000] native-pub
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use nokhwa::pixel_format::RgbFormat;
 use nokhwa::utils::{CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution};
 use nokhwa::Camera;
@@ -56,11 +57,64 @@ fn synthetic(w: usize, h: usize, t_ms: u128) -> Vec<u8> {
     out
 }
 
+/// Fuente de audio: tono de 440 Hz (SYNTH) o micrófono (cpal). Entrega PCM f32 mono a 48 kHz.
+/// Devuelve también el stream de cpal, que debe seguir vivo mientras se publica.
+fn audio_source() -> (mpsc::Receiver<Vec<f32>>, Option<cpal::Stream>) {
+    let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(64);
+    if std::env::var("SYNTH").is_ok() {
+        std::thread::spawn(move || {
+            let (start, mut n) = (Instant::now(), 0u64);
+            loop {
+                let chunk: Vec<f32> = (0..960).map(|i| 0.3 * ((n + i) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin()).collect();
+                n += 960;
+                if tx.send(chunk).is_err() { return; }
+                // Cadencia exacta de 20 ms por bloque, sin acumular deriva.
+                let due = start + Duration::from_millis(20 * n / 960);
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            }
+        });
+        return (rx, None);
+    }
+    let dev = cpal::default_host().default_input_device().expect("sin micrófono");
+    let cfg = dev.default_input_config().expect("config del micrófono");
+    let (rate, ch) = (cfg.sample_rate() as f32, cfg.channels() as usize);
+    eprintln!("native-pub: micrófono {rate} Hz, {ch} canales");
+    let mut pos = 0f32; // posición fraccionaria para remuestrear a 48 kHz por interpolación lineal
+    let mut last = 0f32;
+    let stream = dev
+        .build_input_stream(
+            cfg.config(),
+            move |data: &[f32], _| {
+                let mono: Vec<f32> = data.chunks(ch).map(|f| f.iter().sum::<f32>() / ch as f32).collect();
+                let out = if (rate - 48_000.0).abs() < 1.0 { mono } else {
+                    let step = rate / 48_000.0;
+                    let mut o = Vec::new();
+                    while (pos as usize) < mono.len() {
+                        let i = pos as usize;
+                        let (a, b) = (if i == 0 { last } else { mono[i - 1] }, mono[i]);
+                        o.push(a + (b - a) * pos.fract());
+                        pos += step;
+                    }
+                    pos -= mono.len() as f32;
+                    last = *mono.last().unwrap_or(&0.0);
+                    o
+                };
+                let _ = tx.try_send(out);
+            },
+            |e| eprintln!("micrófono: {e}"),
+            None,
+        )
+        .expect("abrir micrófono (se asume f32)");
+    stream.play().expect("iniciar micrófono");
+    (rx, Some(stream))
+}
+
 fn main() {
     let sfu = std::env::var("SFU_URL").unwrap_or_else(|_| "127.0.0.1:3000".into());
     let (w, h, fps, kbps): (u32, u32, u32, u32) = (env("W", 1280), env("H", 720), env("FPS", 30), env("BITRATE_KBPS", 2000));
     let (tx, rx) = mpsc::sync_channel::<I420Frame>(2);
-    publish::spawn(sfu, rx, kbps * 1000, fps);
+    let (audio, _mic) = if std::env::var("NO_AUDIO").is_ok() { (None, None) } else { let (a, m) = audio_source(); (Some(a), m) };
+    publish::spawn(sfu, rx, audio, kbps * 1000, fps);
 
     if std::env::var("SYNTH").is_ok() {
         eprintln!("native-pub: patrón sintético {w}x{h}@{fps}");

@@ -3,7 +3,7 @@ mod assets;
 mod chat;
 mod chat_store;
 mod livekit;
-mod model;
+pub use streamhive_model as model;
 mod monitor;
 mod output;
 mod remote;

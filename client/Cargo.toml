@@ -1,0 +1,23 @@
+[package]
+name = "streamhive-client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+authors = ["Johpaz/StreamHive contributors"]
+description = "Cliente REST y de eventos (WebSocket) del backend de StreamHive para clientes nativos"
+
+[dependencies]
+streamhive-model = { path = "../model" }
+streamhive-core = { path = "../core" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
+url = "=2.5.8"
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls", "cookies", "stream"] }
+base64 = "=0.22.1"
+tokio = { version = "=1.53.3", features = ["rt", "macros", "time", "sync", "fs", "io-util"] }
+tokio-tungstenite = { version = "=0.28.0", features = ["rustls-tls-webpki-roots"] }
+futures-util = "=0.3.34"
+
+[dev-dependencies]
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }

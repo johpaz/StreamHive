@@ -57,16 +57,23 @@ fn i420_to_bgra(i420: &[u8], w: usize, h: usize) -> Vec<u8> {
 /// Conecta al SFU (`host:puerto` HTTP) y devuelve los frames decodificados. Cada `stats_every`
 /// imprime en stderr fps, tamaño y coste de decodificación + conversión.
 pub fn spawn(sfu_addr: String, stats_every: Option<Duration>) -> mpsc::Receiver<Frame> {
+    spawn_av(sfu_addr, stats_every).0
+}
+
+/// Como [`spawn`], pero también entrega el audio: bloques PCM f32 mono a 48 kHz, decodificados
+/// de Opus. Los bloques llegan en orden; si el consumidor no los lee, se descartan los más nuevos.
+pub fn spawn_av(sfu_addr: String, stats_every: Option<Duration>) -> (mpsc::Receiver<Frame>, mpsc::Receiver<Vec<f32>>) {
     let (tx, rx) = mpsc::sync_channel(2);
+    let (atx, arx) = mpsc::sync_channel(64);
     std::thread::spawn(move || {
-        if let Err(e) = run(&sfu_addr, tx, stats_every) {
+        if let Err(e) = run(&sfu_addr, tx, atx, stats_every) {
             eprintln!("sfu-client: terminó con error: {e}");
         }
     });
-    rx
+    (rx, arx)
 }
 
-fn run(sfu: &str, tx: mpsc::SyncSender<Frame>, stats_every: Option<Duration>) -> Result<(), Box<dyn std::error::Error>> {
+fn run(sfu: &str, tx: mpsc::SyncSender<Frame>, atx: mpsc::SyncSender<Vec<f32>>, stats_every: Option<Duration>) -> Result<(), Box<dyn std::error::Error>> {
     from_feature_flags().install_process_default();
     let socket = UdpSocket::bind("127.0.0.1:0")?;
     let local = socket.local_addr()?;
@@ -83,6 +90,8 @@ fn run(sfu: &str, tx: mpsc::SyncSender<Frame>, stats_every: Option<Duration>) ->
     let mut kinds: HashMap<Mid, MediaKind> = HashMap::new();
     let mut decoders: HashMap<Mid, vp8_decoder::Decoder> = HashMap::new();
     let mut last_pli: HashMap<Mid, Instant> = HashMap::new();
+    let mut opus: HashMap<Mid, opus_pure::OpusDecoder> = HashMap::new();
+    let (mut apk, mut asq, mut asn) = (0u32, 0f64, 0u64);
     let mut chan: Option<ChannelId> = None;
     let mut buf = vec![0u8; 2000];
     let (mut n, mut size, mut work, mut t0) = (0u32, (0u32, 0u32), Duration::ZERO, Instant::now());
@@ -106,6 +115,21 @@ fn run(sfu: &str, tx: mpsc::SyncSender<Frame>, stats_every: Option<Duration>) ->
                     }
                     Event::MediaAdded(m) => {
                         kinds.insert(m.mid, m.kind);
+                    }
+                    Event::MediaData(d) if kinds.get(&d.mid) == Some(&MediaKind::Audio) => {
+                        let dec = match opus.entry(d.mid) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => e.insert(opus_pure::OpusDecoder::new(48_000, 1)?),
+                        };
+                        let mut pcm = vec![0f32; opus_pure::MAX_PACKET_SAMPLES];
+                        // Un paquete corrupto no debe tumbar la llamada: se descarta.
+                        if let Ok(n) = dec.decode(&d.data, opus_pure::MAX_PACKET_SAMPLES, &mut pcm) {
+                            pcm.truncate(n);
+                            apk += 1;
+                            asn += n as u64;
+                            asq += pcm.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>();
+                            let _ = atx.try_send(pcm);
+                        }
                     }
                     Event::MediaData(d) if kinds.get(&d.mid) == Some(&MediaKind::Video) => {
                         let started = Instant::now();
@@ -140,7 +164,10 @@ fn run(sfu: &str, tx: mpsc::SyncSender<Frame>, stats_every: Option<Duration>) ->
             if t0.elapsed() >= every {
                 let s = t0.elapsed().as_secs_f32();
                 eprintln!("sfu-client: {:.1} fps decodificados, {}x{}, {:.2} ms/frame (decodificar + convertir)", n as f32 / s, size.0, size.1, work.as_secs_f64() * 1000.0 / n.max(1) as f64);
-                (n, work, t0) = (0, Duration::ZERO, Instant::now());
+                if apk > 0 {
+                    eprintln!("sfu-client: audio {:.0} paquetes/s, RMS {:.4}", apk as f32 / s, (asq / asn.max(1) as f64).sqrt());
+                }
+                (n, work, t0, apk, asq, asn) = (0, Duration::ZERO, Instant::now(), 0, 0.0, 0);
             }
         }
         socket.set_read_timeout(Some((timeout - Instant::now()).max(Duration::from_millis(1))))?;

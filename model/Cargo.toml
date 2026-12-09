@@ -1,0 +1,12 @@
+[package]
+name = "streamhive-model"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+authors = ["Johpaz/StreamHive contributors"]
+description = "Tipos de dominio de StreamHive compartidos entre el backend y los clientes nativos"
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+uuid = { version = "=1.27.0", features = ["v4", "serde"] }

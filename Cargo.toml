@@ -1,5 +1,5 @@
 [workspace]
-members = ["backend", "sessions", "desktop/gpui-app", "sfu-spike", "sfu-client"]
+members = ["backend", "sessions", "desktop/gpui-app", "sfu-spike", "sfu-client", "model", "client", "core", "desktop/studio"]
 resolver = "2"
 
 # GPUI arrastra xattr 0.2.3, que usa libc::ENOATTR (ausente en Linux con libc 0.2.190).
