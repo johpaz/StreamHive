@@ -84,7 +84,7 @@ impl Player {
 }
 
 fn ffmpeg() -> tokio::process::Command {
-    let mut c = tokio::process::Command::new(std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".into()));
+    let mut c = tokio::process::Command::new(crate::launcher::ffmpeg_bin());
     c.args(["-hide_banner", "-loglevel", "error"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
     crate::launcher::die_with_parent(&mut c, 9);
     c

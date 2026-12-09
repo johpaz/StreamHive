@@ -88,6 +88,42 @@ pub fn backend_bin() -> PathBuf {
     std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(name))).unwrap_or_else(|| name.into())
 }
 
+/// Busca `rel` junto al ejecutable o en las carpetas de arriba (hasta 5 niveles), como `livekit_bin`.
+fn near_exe(rels: &[&str], want_dir: bool) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent();
+    for _ in 0..5 {
+        let d = dir?;
+        for rel in rels {
+            let c = d.join(rel);
+            if if want_dir { c.is_dir() } else { c.is_file() } {
+                return Some(c);
+            }
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// Carpeta con la web que ven los invitados (enlace de invitación): `STREAMHIVE_WEB`, o `web` junto al
+/// ejecutable (paquete) o `frontend/dist` (árbol de desarrollo). Sin ella el backend no sirve la página de invitados.
+pub fn web_dir() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("STREAMHIVE_WEB") {
+        return Some(p.into());
+    }
+    near_exe(&["web", "frontend/dist"], true)
+}
+
+/// ffmpeg para el compositor y la reproducción de medios: `FFMPEG_BIN`, `ffmpeg` junto al ejecutable
+/// (paquete), o el del sistema.
+pub fn ffmpeg_bin() -> PathBuf {
+    if let Some(p) = std::env::var_os("FFMPEG_BIN") {
+        return p.into();
+    }
+    let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    near_exe(&[name, &format!("bin/{name}")], false).unwrap_or_else(|| name.into())
+}
+
 /// Backend en marcha. Al soltarlo (o al cerrar la app) el proceso hijo se termina.
 pub struct Backend {
     pub base: String,
@@ -202,6 +238,7 @@ pub async fn start(o: Options) -> Result<Backend, String> {
     let mut command = Command::new(&o.bin);
     command
         .env("ENGINE", "ffmpeg")
+        .env("FFMPEG_BIN", ffmpeg_bin())
         .env("DATA_DIR", &o.data)
         .env("RECORDINGS_DIR", &o.recordings)
         .env("LISTEN_ADDR", format!("127.0.0.1:{port}"))
@@ -220,6 +257,9 @@ pub async fn start(o: Options) -> Result<Backend, String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
+    if let Some(web) = web_dir() {
+        command.env("STATIC_DIR", web);
+    }
     die_with_parent(&mut command, 15 /* SIGTERM */);
     let mut child = command
         .spawn()
@@ -238,6 +278,16 @@ pub async fn start(o: Options) -> Result<Backend, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ffmpeg_falls_back_to_the_system_one_and_the_web_dir_is_optional() {
+        if std::env::var_os("FFMPEG_BIN").is_none() {
+            let name = ffmpeg_bin();
+            assert!(name.file_name().is_some_and(|n| n.to_string_lossy().starts_with("ffmpeg")), "{name:?}");
+        }
+        // Nunca entra en pánico aunque no haya carpeta web (entonces el backend simplemente no sirve invitados).
+        let _ = web_dir();
+    }
+
     use super::*;
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("streamhive-launcher-{name}-{}", std::process::id()));

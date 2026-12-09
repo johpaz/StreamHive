@@ -446,7 +446,7 @@ async fn run(client: Client, frames: Shared, bus: Arc<Bus>, token: &str, format:
     let url = client.ingest_url(token, format).map_err(|e| e.to_string())?;
     let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.map_err(|e| format!("Compositor: no se pudo abrir la ingesta: {e}"))?;
     // 3. El codificador.
-    let mut command = tokio::process::Command::new(std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".into()));
+    let mut command = tokio::process::Command::new(crate::launcher::ffmpeg_bin());
     let audio_port = std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| format!("Compositor: sin puerto libre: {e}"))?;
     command.args(ffmpeg_args(w, h, audio_port)).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit()).kill_on_drop(true);
     // Si la app muere sin limpiar, ffmpeg no debe quedar vivo consumiendo CPU.

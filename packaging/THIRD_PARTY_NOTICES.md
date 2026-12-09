@@ -21,6 +21,14 @@ StreamHive incluye y ejecuta, como **procesos independientes**, los siguientes p
 ## LiveKit Server (Apache-2.0)
 - https://github.com/livekit/livekit — release oficial, verificada por SHA-256.
 
+## App nativa (GPUI)
+- **GPUI / gpui-component** (Apache-2.0): interfaz nativa del anfitrión.
+- **LiveKit Rust SDK / libwebrtc** (Apache-2.0 / BSD-3): sala de medios y publicación de cámara y micrófono.
+- **Liberation Sans** (SIL Open Font License 1.1): tipografía del compositor, incluida en el binario (`desktop/studio/assets/fonts/LICENSE`).
+- **MediaPipe Selfie Segmentation** (Apache-2.0, Google): modelo de segmentación para los efectos de cámara, en formato ONNX
+  (https://huggingface.co/onnx-community/mediapipe_selfie_segmentation), ejecutado con **tract** (MIT/Apache-2.0). Se procesa en el equipo.
+- **nokhwa**, **cpal**, **fast_image_resize**, **ab_glyph**, **image** y demás dependencias de Rust: ver `Cargo.lock` (licencias MIT/Apache-2.0).
+
 ## Electron / Chromium
 - https://www.electronjs.org — MIT; Chromium y sus componentes mantienen sus propias licencias (`LICENSES.chromium.html` dentro de la app).
 
