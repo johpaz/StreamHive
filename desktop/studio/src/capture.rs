@@ -91,7 +91,7 @@ pub struct CameraPub {
     pub height: u32,
 }
 impl CameraPub {
-    pub async fn start(lp: LocalParticipant, index: u32, frames: Shared) -> Result<Self, String> {
+    pub async fn start(lp: LocalParticipant, index: u32, frames: Shared, effect: Arc<std::sync::Mutex<crate::effects::Effect>>) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let source = NativeVideoSource::new(VideoResolution { width: W, height: H }, false);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, u32), String>>();
@@ -107,9 +107,13 @@ impl CameraPub {
             let (w, h) = (f.width(), f.height());
             let _ = ready_tx.send(Ok((w, h)));
             let (start, mut n) = (Instant::now(), 0u64);
+            let mut processor = crate::effects::Processor::default();
             while !flag.load(Ordering::Relaxed) {
                 let Ok(frame) = cam.frame() else { continue };
-                let Ok(rgb) = frame.decode_image::<RgbFormat>() else { continue };
+                let Ok(mut rgb) = frame.decode_image::<RgbFormat>() else { continue };
+                // Efecto de fondo (si hay): lo ven por igual la vista previa, el programa y los invitados.
+                let current = effect.lock().unwrap().clone();
+                processor.apply(&current, &mut rgb, w as usize, h as usize);
                 let mut buf = I420Buffer::new(w, h);
                 rgb_to_i420(rgb.as_raw(), w as usize, h as usize, &mut buf);
                 src.capture_frame(&VideoFrame { rotation: VideoRotation::VideoRotation0, timestamp_us: start.elapsed().as_micros() as i64, frame_metadata: None, buffer: buf });

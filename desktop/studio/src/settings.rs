@@ -49,7 +49,23 @@ impl Studio {
                 cx.notify();
             })));
         }
-        card.child(div().text_sm().child("Micrófono")).child(row).child(div().text_xs().opacity(0.7).child("El cambio se aplica la próxima vez que enciendas el dispositivo."))
+        card = card.child(div().text_sm().child("Micrófono")).child(row);
+        // Fondo de la cámara: se aplica al instante, con la cámara encendida o no.
+        let mut fx = h_flex().gap_2().flex_wrap();
+        let options: Vec<(String, String)> = [("off".to_string(), "Sin efecto".to_string()), ("blur".to_string(), "Desenfoque".to_string())].into_iter().chain(crate::effects::BACKGROUNDS.iter().map(|b| (b.0.to_string(), b.1.to_string()))).collect();
+        for (key, label) in options {
+            let on = self.effect_choice == key;
+            let pick = key.clone();
+            let b = Button::new(SharedString::from(format!("fx-{key}"))).small().label(label);
+            fx = fx.child(if on { b.primary() } else { b.outline() }.on_click(cx.listener(move |t, _, _, cx| {
+                t.effect_choice = pick.clone();
+                let effect = crate::effects::effect_for(&pick);
+                *t.effect.lock().unwrap() = effect;
+                cx.notify();
+            })));
+        }
+        card.child(div().text_sm().child("Fondo de la cámara")).child(fx).child(div().text_xs().opacity(0.7).child("Segmenta a la persona en tu equipo; no sube nada a ningún servicio."))
+            .child(div().text_xs().opacity(0.7).child("El cambio se aplica la próxima vez que enciendas el dispositivo."))
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {

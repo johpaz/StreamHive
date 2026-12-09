@@ -3,6 +3,7 @@ mod audio_bus;
 mod audio_out;
 mod capture;
 mod compositor;
+mod effects;
 mod chat;
 mod launcher;
 mod live;
@@ -126,6 +127,9 @@ struct Studio {
     /// Cuándo llegó el último frame de cada identidad (para marcar "sin señal").
     last_frame: std::collections::HashMap<String, std::time::Instant>,
     /// Dispositivos elegidos en Ajustes (`None` = el primero / el predeterminado).
+    /// Efecto de fondo de la cámara, compartido con el hilo de captura (cambia sin reiniciar la cámara).
+    effect: Arc<std::sync::Mutex<effects::Effect>>,
+    effect_choice: String,
     cam_choice: Option<u32>,
     mic_choice: Option<String>,
     livekit_port: Option<u16>,
@@ -195,7 +199,7 @@ impl Studio {
             }
         })
         .detach();
-        Self { client: None, _backend: None, screen: Screen::Connecting, busy: false, error: None, password, name, url, key, section: Section::Studio, format: OutputFormat::Landscape, focus: false, focus_prev: None, focus_dismissed: None, snapshot: None, offline: false, scene_name, win: window.window_handle(), live: None, images: Default::default(), media_error: None, cam: None, mic: None, media_busy: false, bus: Default::default(), compositor: None, compositor_status: Default::default(), idle_ticks: 0, last_frame: Default::default(), cam_choice: None, mic_choice: None, livekit_port: None, chat: Default::default(), slate_form, settings: Default::default(), profile_name, profile_studio, profile_title, rec_path, chat_input, chat_scroll: ScrollHandle::new(), seen: HashSet::new(), seen_ready: false, chimed: HashSet::new(), recordings: vec![], invitations: vec![], new_link: None, rows: vec![], presets: vec![], max: 5, platform: "custom".into() }
+        Self { client: None, _backend: None, screen: Screen::Connecting, busy: false, error: None, password, name, url, key, section: Section::Studio, format: OutputFormat::Landscape, focus: false, focus_prev: None, focus_dismissed: None, snapshot: None, offline: false, scene_name, win: window.window_handle(), live: None, images: Default::default(), media_error: None, cam: None, mic: None, media_busy: false, bus: Default::default(), compositor: None, compositor_status: Default::default(), idle_ticks: 0, last_frame: Default::default(), cam_choice: None, effect: Arc::new(std::sync::Mutex::new(effects::Effect::Off)), effect_choice: "off".into(), mic_choice: None, livekit_port: None, chat: Default::default(), slate_form, settings: Default::default(), profile_name, profile_studio, profile_title, rec_path, chat_input, chat_scroll: ScrollHandle::new(), seen: HashSet::new(), seen_ready: false, chimed: HashSet::new(), recordings: vec![], invitations: vec![], new_link: None, rows: vec![], presets: vec![], max: 5, platform: "custom".into() }
     }
 
     /// Ejecuta una llamada de red y, al terminar, aplica el resultado en la vista.
@@ -380,7 +384,7 @@ impl Studio {
             return;
         }
         self.media_busy = true;
-        let (room, frames, current, choice) = (live.room.clone(), live.frames.clone(), self.cam.take(), self.cam_choice);
+        let (room, frames, current, choice, effect) = (live.room.clone(), live.frames.clone(), self.cam.take(), self.cam_choice, self.effect.clone());
         cx.spawn(async move |this, cx| {
             let r = net::run(async move {
                 match current {
@@ -399,7 +403,7 @@ impl Studio {
                         let mut last = "No se encontró ninguna cámara".to_string();
                         let mut found = None;
                         for index in indexes {
-                            match capture::CameraPub::start(room.local_participant(), index, frames.clone()).await {
+                            match capture::CameraPub::start(room.local_participant(), index, frames.clone(), effect.clone()).await {
                                 Ok(c) => {
                                     found = Some(c);
                                     break;
