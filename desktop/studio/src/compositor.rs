@@ -182,6 +182,12 @@ pub fn compose(canvas: &mut Canvas, resizer: &mut Resizer, scene: &Scene, format
         canvas.blit_cover(resizer, bg, 0, 0, canvas.width, canvas.height);
     }
     if let Some((slate, remaining)) = scene.slate {
+        // Fondo generado (Colmena/Aurora/Líneas) salvo que la pantalla traiga su propia imagen.
+        if !slate.background_asset.as_ref().is_some_and(|id| scene.assets.contains_key(id))
+            && let Some(art) = crate::slate_art::cached(slate.style, &slate.background, &slate.accent, canvas.width, canvas.height)
+        {
+            canvas.blit_cover(resizer, &art, 0, 0, canvas.width, canvas.height);
+        }
         draw_slate(canvas, resizer, slate, remaining, format, scene.assets);
         return;
     }
@@ -193,7 +199,7 @@ pub fn compose(canvas: &mut Canvas, resizer: &mut Resizer, scene: &Scene, format
         let TileKind::Camera(id) = kind else {
             // Contenido compartido: fondo oscuro y la pantalla o la imagen entera (`object-fit: contain`).
             canvas.fill_rect(tx as f32, ty as f32, tw as f32, th as f32, (0x08, 0x0e, 0x16), 1.0);
-            let shared = program.screen.as_ref().and_then(|id| scene.frames.get(&crate::live::screen_key(id))).or_else(|| program.media_asset.as_ref().and_then(|id| scene.assets.get(id)));
+            let shared = program.screen.as_ref().and_then(|id| scene.frames.get(&crate::live::screen_key(id))).or_else(|| program.media_asset.as_ref().and_then(|id| scene.assets.get(id).or_else(|| scene.frames.get(crate::media_play::VIDEO_KEY))));
             match shared {
                 Some(img) => canvas.blit_contain(resizer, img, tx as f32, ty as f32, tw as f32, th as f32),
                 None => canvas.text_centered("Esperando contenido", tx as f32 + tw as f32 / 2.0, ty as f32 + th as f32 / 2.0 - 0.75 * u, 1.5 * u, false, (0x77, 0x91, 0xa5), 1.0),
@@ -300,6 +306,23 @@ fn draw_slate(canvas: &mut Canvas, resizer: &mut Resizer, slate: &Slate, remaini
     }
 }
 
+/// Fuentes de audio que suenan en el programa: micrófonos de quienes están en pantalla (si están
+/// activados) y el audio de la pantalla compartida cuando el anfitrión lo pidió. Con una pantalla de
+/// inicio/pausa/fin al aire no se oye nada.
+fn audible_ids(program: &Program, slate: Option<&Slate>) -> Vec<String> {
+    if let Some(slate) = slate {
+        return if slate.music_asset.is_some() { vec![crate::media_play::MUSIC_KEY.to_string()] } else { vec![] };
+    }
+    let mut ids = if program.microphones_enabled { program.identities.clone() } else { vec![] };
+    if program.layout == streamhive_core::model::Layout::Screen && program.screen_audio && let Some(id) = &program.screen {
+        ids.push(crate::live::screen_key(id));
+    }
+    if program.layout == streamhive_core::model::Layout::Screen && program.screen.is_none() && program.media_asset.is_some() {
+        ids.push(crate::media_play::AUDIO_KEY.to_string());
+    }
+    ids
+}
+
 fn now_ms() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
@@ -314,6 +337,40 @@ fn wanted_assets(st: &streamhive_client::RenderState) -> Vec<String> {
         ids.extend(slate.logo_asset.iter().cloned());
     }
     ids
+}
+
+/// Archivos (vídeo, audio, música de pantallas) que hay que tener en disco para reproducirlos.
+fn wanted_files(st: &streamhive_client::RenderState) -> Vec<String> {
+    let mut ids: Vec<String> = st.program.media_asset.iter().filter(|id| st.assets.iter().any(|a| &a.id == *id && a.kind != "image")).cloned().collect();
+    for slate in [&st.slates.start, &st.slates.pause, &st.slates.end] {
+        ids.extend(slate.music_asset.iter().cloned());
+    }
+    ids
+}
+
+/// Lo que debe sonar/verse de la biblioteca ahora: (especificación, posición en s, volumen).
+fn content_media(st: &streamhive_client::RenderState, now_server_ms: f64) -> Option<(crate::media_play::Spec, f64, f32)> {
+    let p = &st.program;
+    if p.layout != streamhive_core::model::Layout::Screen || p.screen.is_some() {
+        return None;
+    }
+    let id = p.media_asset.as_ref()?;
+    let asset = st.assets.iter().find(|a| &a.id == id)?;
+    if asset.kind == "image" {
+        return None;
+    }
+    let pb = &p.playback;
+    let spec = crate::media_play::Spec { asset: id.clone(), playing: pb.playing, looped: pb.looped, position_bits: pb.position.to_bits(), started_at_ms: pb.started_at_ms, video: asset.kind == "video" };
+    Some((spec, streamhive_core::composition::playback_time(pb, now_server_ms, f64::INFINITY), pb.volume as f32))
+}
+
+/// Música de la pantalla al aire: en bucle desde que se mostró, con su volumen.
+fn slate_music(st: &streamhive_client::RenderState, now_server_ms: f64) -> Option<(crate::media_play::Spec, f64, f32)> {
+    let shown = shown_slate(Some(&st.slates), st.active_slate.as_ref())?;
+    let id = shown.slate.music_asset.as_ref()?;
+    let spec = crate::media_play::Spec { asset: id.clone(), playing: true, looped: true, position_bits: 0, started_at_ms: None, video: false };
+    let _ = now_server_ms;
+    Some((spec, 0.0, shown.slate.music_volume as f32))
 }
 
 pub fn dimensions(format: OutputFormat) -> (u32, u32) {
@@ -422,8 +479,11 @@ async fn run(client: Client, frames: Shared, bus: Arc<Bus>, token: &str, format:
     let offset_of = |st: &streamhive_client::RenderState| st.server_time_ms as f64 - now_ms();
     let shared = Arc::new(std::sync::Mutex::new((state.clone(), offset_of(&state))));
     let assets: Arc<std::sync::Mutex<HashMap<String, Arc<Frame>>>> = Arc::default();
+    // Vídeos/audios de la biblioteca ya descargados a disco (carpeta propia de este proceso).
+    let media_dir = std::env::temp_dir().join(format!("streamhive-media-{}", std::process::id()));
+    let files: Arc<std::sync::Mutex<HashMap<String, std::path::PathBuf>>> = Arc::default();
     let poller = {
-        let (c, tk, fm, sh, assets) = (client.clone(), token.to_string(), format.to_string(), shared.clone(), assets.clone());
+        let (c, tk, fm, sh, assets, files, dir) = (client.clone(), token.to_string(), format.to_string(), shared.clone(), assets.clone(), files.clone(), media_dir.clone());
         tokio::spawn(async move {
             let mut acked = state.program.revision;
             let mut requested: std::collections::HashSet<String> = Default::default();
@@ -444,6 +504,18 @@ async fn run(client: Client, frames: Shared, bus: Arc<Bus>, token: &str, format:
                             });
                         }
                     }
+                    for id in wanted_files(&next) {
+                        if requested.insert(format!("file:{id}")) {
+                            let (c, files, dir) = (c.clone(), files.clone(), dir.clone());
+                            tokio::spawn(async move {
+                                let Ok(bytes) = c.download_asset(&id).await else { return };
+                                let path = dir.join(id.replace(['/', '\\'], "_"));
+                                if tokio::fs::create_dir_all(&dir).await.is_ok() && tokio::fs::write(&path, bytes).await.is_ok() {
+                                    files.lock().unwrap().insert(id, path);
+                                }
+                            });
+                        }
+                    }
                     let offset = offset_of(&next);
                     *sh.lock().unwrap() = (next, offset);
                 }
@@ -453,7 +525,9 @@ async fn run(client: Client, frames: Shared, bus: Arc<Bus>, token: &str, format:
     };
     // Audio: un bloque de 10 ms por tic de reloj real; si el bucle se atrasa, recupera los bloques perdidos.
     let audio_state = shared.clone();
+    let mixer_bus = bus.clone();
     let mixer = tokio::spawn(async move {
+        let bus = mixer_bus;
         // ffmpeg abre el puerto de audio cuando termina de sondear el vídeo: se reintenta.
         let mut audio = None;
         for _ in 0..500 {
@@ -479,7 +553,7 @@ async fn run(client: Client, frames: Shared, bus: Arc<Bus>, token: &str, format:
                 let guard = audio_state.lock().unwrap();
                 let st = &guard.0;
                 // Con una pantalla al aire no se oye a nadie (lo define `slate_program`).
-                if st.program.microphones_enabled && shown_slate(Some(&st.slates), st.active_slate.as_ref()).is_none() { st.program.identities.clone() } else { vec![] }
+                audible_ids(&st.program, shown_slate(Some(&st.slates), st.active_slate.as_ref()).map(|s| s.slate))
             };
             let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
             let block: Vec<u8> = bus.next_block(&refs).into_iter().flat_map(i16::to_le_bytes).collect();
@@ -491,12 +565,21 @@ async fn run(client: Client, frames: Shared, bus: Arc<Bus>, token: &str, format:
         }
     });
     let (mut canvas, mut resizer) = (Canvas::new(w, h), Resizer::new());
+    let mut media = crate::media_play::Player::new(crate::media_play::AUDIO_KEY, bus.clone());
+    let mut music = crate::media_play::Player::new(crate::media_play::MUSIC_KEY, bus.clone());
     let mut tick = tokio::time::interval(Duration::from_micros(1_000_000 / FPS as u64));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result = loop {
         tick.tick().await;
         let (state, offset) = shared.lock().unwrap().clone();
-        let snapshot: HashMap<String, Arc<Frame>> = frames.lock().unwrap().latest.clone();
+        let mut snapshot: HashMap<String, Arc<Frame>> = frames.lock().unwrap().latest.clone();
+        let now_server = now_ms() + offset;
+        let path_of = |id: &str| files.lock().unwrap().get(id).cloned();
+        media.sync(content_media(&state, now_server), &path_of);
+        music.sync(slate_music(&state, now_server), &path_of);
+        if let Some(f) = media.frame.lock().unwrap().clone() {
+            snapshot.insert(crate::media_play::VIDEO_KEY.to_string(), f);
+        }
         let loaded = assets.lock().unwrap().clone();
         let shown = shown_slate(Some(&state.slates), state.active_slate.as_ref());
         let slate = shown.map(|s| (s.slate, s.ends_at_ms.map(|end| streamhive_core::slate::remaining_seconds(end as f64, now_ms(), offset))));
@@ -506,6 +589,7 @@ async fn run(client: Client, frames: Shared, bus: Arc<Bus>, token: &str, format:
         }
     };
     poller.abort();
+    let _ = std::fs::remove_dir_all(&media_dir);
     pump.abort();
     mixer.abort();
     result
@@ -514,7 +598,7 @@ async fn run(client: Client, frames: Shared, bus: Arc<Bus>, token: &str, format:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use streamhive_core::model::{ContentMode, Layout};
+    use streamhive_core::model::{ContentMode, Layout, SlateStyle};
 
     fn solid(w: u32, h: u32, bgra: [u8; 4]) -> Arc<Frame> {
         Arc::new(Frame { width: w, height: h, bgra: bgra.repeat((w * h) as usize) })
@@ -576,7 +660,7 @@ mod tests {
     }
 
     fn slate(title: &str, timer: u32) -> Slate {
-        Slate { title: title.into(), background: "#102030".into(), timer_seconds: timer, ..Slate::default() }
+        Slate { title: title.into(), background: "#102030".into(), timer_seconds: timer, style: SlateStyle::Liso, ..Slate::default() }
     }
 
     fn render_slate(slate: &Slate, remaining: Option<u64>, format: OutputFormat, assets: &HashMap<String, Arc<Frame>>) -> Canvas {
@@ -743,6 +827,75 @@ mod tests {
         render(&mut c, &mut r, &program, &HashMap::new());
         assert_eq!(c.pixel(5, 5), [0x16, 0x0e, 0x08, 255], "el área de contenido cubre el programa");
         assert!(count_different(&c, (200, 160), (440, 200), [0x16, 0x0e, 0x08, 255]) > 50, "se lee el aviso «Esperando contenido»");
+    }
+
+    #[test]
+    fn screen_audio_is_mixed_only_when_asked_and_never_under_a_slate() {
+        let mut p = Program::default();
+        p.layout = Layout::Screen;
+        p.identities = vec!["a".into()];
+        p.screen = Some("host".into());
+        assert_eq!(audible_ids(&p, None), vec!["a".to_string()]);
+        p.screen_audio = true;
+        assert_eq!(audible_ids(&p, None), vec!["a".to_string(), "host#screen".to_string()]);
+        p.microphones_enabled = false;
+        assert_eq!(audible_ids(&p, None), vec!["host#screen".to_string()], "el audio de la pantalla no depende de los micrófonos");
+        assert!(audible_ids(&p, Some(&Slate::default())).is_empty());
+        p.layout = Layout::Grid;
+        assert!(audible_ids(&p, None).is_empty(), "fuera de la composición de contenido no suena");
+    }
+
+    fn render_state(program: Program) -> streamhive_client::RenderState {
+        let asset = |id: &str, kind: &str| streamhive_core::model::Asset { id: id.into(), name: id.into(), filename: id.into(), mime: String::new(), kind: kind.into(), bytes: 1, created: 0 };
+        streamhive_client::RenderState {
+            program,
+            assets: vec![asset("clip", "video"), asset("pic", "image"), asset("song", "audio")],
+            server_time_ms: 0,
+            slates: Default::default(),
+            active_slate: None,
+            names: Default::default(),
+        }
+    }
+
+    #[test]
+    fn library_video_plays_from_the_server_clock_and_images_do_not_need_a_player() {
+        let mut p = Program::default();
+        p.layout = Layout::Screen;
+        p.media_asset = Some("clip".into());
+        p.playback = streamhive_core::model::Playback { playing: true, position: 2.0, started_at_ms: Some(1000), volume: 0.5, looped: false };
+        let (spec, at, volume) = content_media(&render_state(p.clone()), 4000.0).expect("hay que reproducir el vídeo");
+        assert!(spec.video && spec.playing);
+        assert_eq!(at, 5.0, "2 s guardados + 3 s transcurridos según el reloj del servidor");
+        assert_eq!(volume, 0.5);
+        assert!(wanted_files(&render_state(p.clone())).contains(&"clip".to_string()));
+        assert!(!wanted_images_include(&render_state(p.clone()), "clip"), "un vídeo no se decodifica como imagen");
+        p.media_asset = Some("pic".into());
+        assert!(content_media(&render_state(p.clone()), 4000.0).is_none(), "las imágenes se pintan, no se reproducen");
+        assert!(wanted_images_include(&render_state(p.clone()), "pic"));
+        p.media_asset = Some("clip".into());
+        p.screen = Some("host".into());
+        assert!(content_media(&render_state(p.clone()), 4000.0).is_none(), "la pantalla compartida manda sobre el archivo");
+        p.screen = None;
+        p.layout = Layout::Grid;
+        assert!(content_media(&render_state(p), 4000.0).is_none(), "fuera de la composición de contenido no se reproduce");
+    }
+
+    fn wanted_images_include(st: &streamhive_client::RenderState, id: &str) -> bool {
+        wanted_assets(st).iter().any(|x| x == id)
+    }
+
+    #[test]
+    fn slate_music_loops_quietly_while_the_slate_is_up() {
+        let mut st = render_state(Program::default());
+        st.slates.pause.music_asset = Some("song".into());
+        st.slates.pause.music_volume = 0.3;
+        assert!(slate_music(&st, 0.0).is_none(), "sin pantalla al aire no hay música");
+        st.active_slate = Some(streamhive_core::model::ActiveSlate { kind: streamhive_core::model::SlateKind::Pause, started_at_ms: 0, ends_at_ms: None });
+        let (spec, start, volume) = slate_music(&st, 0.0).expect("suena la música de la pausa");
+        assert!(spec.looped && spec.playing && !spec.video);
+        assert_eq!((start, volume), (0.0, 0.3));
+        assert!(wanted_files(&st).contains(&"song".to_string()));
+        assert_eq!(audible_ids(&st.program, Some(&st.slates.pause)), vec!["music".to_string()]);
     }
 
     #[test]

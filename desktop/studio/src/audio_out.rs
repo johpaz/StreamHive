@@ -89,9 +89,56 @@ impl Player {
     }
 }
 
+/// Campanilla de llegada: dos notas (660 y 880 Hz) de 0,16 s con ataque y caída rápidos, como la web.
+pub fn chime_samples(rate: u32) -> Vec<f32> {
+    let note = (rate as f32 * 0.16) as usize;
+    let mut out = Vec::new();
+    for freq in [660.0f32, 880.0] {
+        for i in 0..note {
+            let t = i as f32 / rate as f32;
+            let env = if t < 0.02 { t / 0.02 } else { (1.0 - (t - 0.02) / 0.14).max(0.0) };
+            out.push((t * freq * std::f32::consts::TAU).sin() * 0.12 * env);
+        }
+    }
+    out
+}
+
+/// Suena la campanilla por la salida predeterminada y termina sola. Sin salida de audio no hace nada.
+pub fn play_chime() {
+    std::thread::spawn(|| {
+        let Some(dev) = cpal::default_host().default_output_device() else { return };
+        let Ok(cfg) = dev.default_output_config() else { return };
+        if cfg.sample_format() != cpal::SampleFormat::F32 {
+            return;
+        }
+        let (rate, ch) = (cfg.sample_rate(), cfg.channels() as usize);
+        let mut samples: VecDeque<f32> = chime_samples(rate).into();
+        let total = samples.len();
+        let Ok(stream) = dev.build_output_stream(cfg.config(), move |out: &mut [f32], _| {
+            for frame in out.chunks_mut(ch) {
+                frame.fill(samples.pop_front().unwrap_or(0.0));
+            }
+        }, |e| eprintln!("audio: {e}"), None) else { return };
+        if stream.play().is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(total as u64 * 1000 / rate as u64 + 200));
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chime_has_two_notes_that_start_and_end_quietly() {
+        let s = chime_samples(48_000);
+        assert_eq!(s.len(), 2 * 7680);
+        assert!(s[0].abs() < 0.01 && s.last().unwrap().abs() < 0.01);
+        assert!(s.iter().all(|v| v.abs() <= 0.12 + 1e-6), "volumen bajo");
+        // Cada nota tiene energía; la segunda nota es más aguda: más cruces por cero.
+        let zc = |x: &[f32]| x.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        assert!(zc(&s[..7680]) > 0 && zc(&s[7680..]) > zc(&s[..7680]));
+    }
 
     #[test]
     fn mixes_people_and_fills_every_channel() {

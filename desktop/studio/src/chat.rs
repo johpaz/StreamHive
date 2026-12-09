@@ -8,6 +8,8 @@ use streamhive_core::chat::{CHAT_FILE_MAX, is_chat_image, link_parts};
 pub struct ChatState {
     pub conversation: Option<String>,
     pub messages: Vec<ChatMessage>,
+    /// Vistas previas de los adjuntos de imagen por id (`None` mientras se descargan o si fallan).
+    pub thumbs: std::collections::HashMap<String, Option<Arc<RenderImage>>>,
 }
 
 /// UUID v4: el servidor exige uno por mensaje y lo usa para no duplicar reintentos.
@@ -31,6 +33,53 @@ impl Studio {
         self.chat_scroll.scroll_to_bottom();
     }
 
+    /// Descarga las imágenes adjuntas que aún no tienen vista previa (una vez cada una).
+    fn load_thumbs(&mut self, cx: &mut Context<Self>) {
+        let Some(conv) = self.chat.conversation.clone() else { return };
+        let wanted: Vec<String> = self.chat.messages.iter().filter(|m| !m.deleted).filter_map(|m| m.attachment.as_ref()).filter(|a| is_chat_image(&a.mime) && !self.chat.thumbs.contains_key(&a.id)).map(|a| a.id.clone()).collect();
+        for id in wanted {
+            self.chat.thumbs.insert(id.clone(), None);
+            let (c, conv, key) = (self.c(), conv.clone(), id.clone());
+            cx.spawn(async move |this, cx| {
+                let bytes = net::run(async move { c.download_chat_file(&id, &conv).await }).await;
+                let Some(Ok(bytes)) = bytes else { return };
+                let Ok(Some(frame)) = tokio::task::spawn_blocking(move || crate::compositor::decode_image(&bytes)).await else { return };
+                let Some(buf) = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra) else { return };
+                let img = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
+                this.update(cx, |t, cx| {
+                    t.chat.thumbs.insert(key, Some(img));
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Guarda un adjunto donde elija la persona.
+    fn save_attachment(&mut self, id: String, name: String, cx: &mut Context<Self>) {
+        let Some(conv) = self.chat.conversation.clone() else { return };
+        let dir = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| ".".into());
+        let target = cx.prompt_for_new_path(&dir, Some(&name));
+        let c = self.c();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = target.await else { return };
+            let result = net::run(async move {
+                let bytes = c.download_chat_file(&id, &conv).await?;
+                tokio::fs::write(&path, bytes).await.map_err(|e| Error::Api { status: 0, message: format!("No se pudo guardar el archivo: {e}") })
+            })
+            .await;
+            this.update(cx, |t, cx| {
+                if let Some(Err(e)) = result {
+                    t.error = Some(message(&e));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Pide el historial sin tocar `busy` ni `error` (lo disparan los eventos del servidor).
     pub fn reload_chat(&mut self, cx: &mut Context<Self>) {
         let c = self.c();
@@ -39,6 +88,7 @@ impl Studio {
             this.update(cx, |t, cx| {
                 if let Some(Ok(page)) = r {
                     t.absorb_chat(page.conversation_id, page.messages);
+                    t.load_thumbs(cx);
                     cx.notify();
                 }
             })
@@ -90,7 +140,10 @@ impl Studio {
             this.update(cx, |t, cx| {
                 t.busy = false;
                 match result {
-                    Some(Ok(msg)) => t.absorb_chat(conversation, vec![msg]),
+                    Some(Ok(msg)) => {
+                        t.absorb_chat(conversation, vec![msg]);
+                        t.load_thumbs(cx);
+                    }
                     Some(Err(e)) => t.error = Some(message(&e)),
                     None => t.error = Some("La subida se interrumpió".into()),
                 }
@@ -138,7 +191,17 @@ impl Studio {
             }
             if let Some(a) = &m.attachment {
                 let kind = if is_chat_image(&a.mime) { "Imagen" } else { "Archivo" };
-                col = col.child(div().text_sm().child(format!("Adjunto · {kind}: {} ({})", a.name, format_bytes(a.size))));
+                if let Some(Some(img)) = self.chat.thumbs.get(&a.id) {
+                    col = col.child(gpui::img(img.clone()).max_h(px(240.)).max_w(px(360.)).rounded_md());
+                }
+                let (id, name) = (a.id.clone(), a.name.clone());
+                col = col.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().text_sm().child(format!("Adjunto · {kind}: {} ({})", a.name, format_bytes(a.size))))
+                        .child(Button::new(SharedString::from(format!("csave-{}", m.id))).ghost().small().label("Guardar").on_click(cx.listener(move |t, _, _, cx| t.save_attachment(id.clone(), name.clone(), cx)))),
+                );
             }
             div().child(col)
         };

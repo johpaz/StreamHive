@@ -95,10 +95,11 @@ pub async fn connect(url: &str, token: &str, player: Option<Arc<Player>>, bus: A
                         }),
                     );
                 }
-                RoomEvent::TrackSubscribed { track: RemoteTrack::Audio(audio), participant, .. } => {
+                RoomEvent::TrackSubscribed { track: RemoteTrack::Audio(audio), publication, participant } => {
                     let player = player.clone();
                     let bus = program_bus.clone();
-                    let id = participant.identity().to_string();
+                    // El audio de la pantalla compartida es otra fuente que el micrófono de la misma persona.
+                    let id = if publication.source() == TrackSource::ScreenshareAudio { screen_key(participant.identity().as_str()) } else { participant.identity().to_string() };
                     if let Some(old) = voices.remove(&id) {
                         old.abort();
                     }
@@ -127,8 +128,8 @@ pub async fn connect(url: &str, token: &str, player: Option<Arc<Player>>, bus: A
                         }),
                     );
                 }
-                RoomEvent::TrackUnsubscribed { track: RemoteTrack::Audio(_), participant, .. } => {
-                    let id = participant.identity().to_string();
+                RoomEvent::TrackUnsubscribed { track: RemoteTrack::Audio(_), publication, participant } => {
+                    let id = if publication.source() == TrackSource::ScreenshareAudio { screen_key(participant.identity().as_str()) } else { participant.identity().to_string() };
                     if let Some(t) = voices.remove(&id) {
                         t.abort();
                     }
@@ -160,6 +161,13 @@ pub async fn connect(url: &str, token: &str, player: Option<Arc<Player>>, bus: A
                     program_bus.remove(&id);
                     let mut s = shared.lock().unwrap();
                     for key in [id.clone(), screen_key(&id)] {
+                        if let Some(t) = voices.remove(&key) {
+                            t.abort();
+                        }
+                        if let Some(p) = &player {
+                            p.remove(&key);
+                        }
+                        program_bus.remove(&key);
                         if let Some(t) = streams.remove(&key) {
                             t.abort();
                         }

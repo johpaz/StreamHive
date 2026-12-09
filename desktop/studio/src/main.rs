@@ -6,7 +6,9 @@ mod compositor;
 mod chat;
 mod launcher;
 mod live;
+mod media_play;
 mod settings;
+mod slate_art;
 mod slates;
 mod net;
 mod stage;
@@ -139,6 +141,8 @@ struct Studio {
     /// Quienes ya estaban esperando al abrir (o ya se avisó) no vuelven a generar alerta.
     seen: HashSet<String>,
     seen_ready: bool,
+    /// Llegadas que ya sonaron (distinto de `seen`: la tarjeta sigue visible hasta descartarla).
+    chimed: HashSet<String>,
     recordings: Vec<Value>,
     invitations: Vec<InvitationItem>,
     /// Enlace recién creado: el servidor solo lo muestra una vez.
@@ -191,7 +195,7 @@ impl Studio {
             }
         })
         .detach();
-        Self { client: None, _backend: None, screen: Screen::Connecting, busy: false, error: None, password, name, url, key, section: Section::Studio, format: OutputFormat::Landscape, focus: false, focus_prev: None, focus_dismissed: None, snapshot: None, offline: false, scene_name, win: window.window_handle(), live: None, images: Default::default(), media_error: None, cam: None, mic: None, media_busy: false, bus: Default::default(), compositor: None, compositor_status: Default::default(), idle_ticks: 0, last_frame: Default::default(), cam_choice: None, mic_choice: None, livekit_port: None, chat: Default::default(), slate_form, settings: Default::default(), profile_name, profile_studio, profile_title, rec_path, chat_input, chat_scroll: ScrollHandle::new(), seen: HashSet::new(), seen_ready: false, recordings: vec![], invitations: vec![], new_link: None, rows: vec![], presets: vec![], max: 5, platform: "custom".into() }
+        Self { client: None, _backend: None, screen: Screen::Connecting, busy: false, error: None, password, name, url, key, section: Section::Studio, format: OutputFormat::Landscape, focus: false, focus_prev: None, focus_dismissed: None, snapshot: None, offline: false, scene_name, win: window.window_handle(), live: None, images: Default::default(), media_error: None, cam: None, mic: None, media_busy: false, bus: Default::default(), compositor: None, compositor_status: Default::default(), idle_ticks: 0, last_frame: Default::default(), cam_choice: None, mic_choice: None, livekit_port: None, chat: Default::default(), slate_form, settings: Default::default(), profile_name, profile_studio, profile_title, rec_path, chat_input, chat_scroll: ScrollHandle::new(), seen: HashSet::new(), seen_ready: false, chimed: HashSet::new(), recordings: vec![], invitations: vec![], new_link: None, rows: vec![], presets: vec![], max: 5, platform: "custom".into() }
     }
 
     /// Ejecuta una llamada de red y, al terminar, aplica el resultado en la vista.
@@ -593,10 +597,17 @@ impl Studio {
         let session = s.broadcast.as_ref().filter(|b| b.ended.is_none()).map(|b| b.id.clone());
         self.focus = focus_after(self.focus, self.focus_prev.as_deref(), session.as_deref(), self.focus_dismissed.as_deref());
         self.focus_prev = session;
+        let waiting: Vec<_> = s.participants.iter().filter(|p| p.status == "waiting").collect();
         if !self.seen_ready {
-            self.seen = s.participants.iter().filter(|p| p.status == "waiting").map(|p| p.id.clone()).collect();
+            self.seen = waiting.iter().map(|p| p.id.clone()).collect();
+            self.chimed = self.seen.clone();
             self.seen_ready = true;
+        } else if let Some(p) = waiting.iter().rev().find(|p| !self.chimed.contains(&p.id)) {
+            // Llegada nueva: campanilla y aviso del sistema (los que ya esperaban al abrir no avisan).
+            audio_out::play_chime();
+            notify_system(&format!("{} quiere entrar", if p.name.is_empty() { "Invitado" } else { &p.name }));
         }
+        self.chimed.extend(waiting.iter().map(|p| p.id.clone()));
         self.snapshot = Some(s);
         self.recordings = recordings;
         self.invitations = invitations;
@@ -1095,6 +1106,14 @@ impl Render for Studio {
         });
         v_flex().size_full().child(banner).child(main)
     }
+}
+
+/// Aviso del sistema. Linux: `notify-send` si existe; si falta o falla, queda la tarjeta y el sonido.
+fn notify_system(body: &str) {
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("notify-send").args(["--app-name=StreamHive", "StreamHive", body]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map(|mut c| std::thread::spawn(move || c.wait()));
+    #[cfg(not(target_os = "linux"))]
+    let _ = body;
 }
 
 fn main() {
