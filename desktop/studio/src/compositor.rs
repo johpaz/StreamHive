@@ -417,6 +417,10 @@ pub async fn supervise(client: Client, frames: Shared, bus: Arc<Bus>, status: Ar
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let Ok(targets) = client.renderers().await else { continue };
+        if targets.is_empty() {
+            // Nadie pide compositor (p. ej. terminó la grabación): un fallo anterior ya no tiene sentido.
+            *status.lock().unwrap() = None;
+        }
         running.retain(|format, (token, r)| targets.iter().any(|t| &t.format == format && t.render_token().as_deref() == Some(token.as_str())) && !r.task.is_finished());
         for t in targets {
             let Some(token) = t.render_token() else { continue };
@@ -425,7 +429,16 @@ pub async fn supervise(client: Client, frames: Shared, bus: Arc<Bus>, status: Ar
             }
             let (c, f, b, st, tk, fmt) = (client.clone(), frames.clone(), bus.clone(), status.clone(), token.clone(), t.format.clone());
             let task = tokio::spawn(async move {
-                let r = run(c, f, b, &tk, &fmt).await;
+                let mut r = run(c.clone(), f, b, &tk, &fmt).await;
+                if r.is_err() {
+                    // Al parar la grabación el backend cierra la ingesta un instante antes de retirar el destino:
+                    // si ya no lo pide, no es un fallo.
+                    tokio::time::sleep(Duration::from_millis(2000)).await;
+                    let wanted = c.renderers().await.map(|t| t.iter().any(|x| x.render_token().as_deref() == Some(tk.as_str()))).unwrap_or(true);
+                    if !wanted {
+                        r = Ok(());
+                    }
+                }
                 if let Err(e) = &r {
                     eprintln!("{e}");
                 }
@@ -945,5 +958,170 @@ mod tests {
     fn dimensions_follow_the_format() {
         assert_eq!(dimensions(OutputFormat::Landscape), (1920, 1080));
         assert_eq!(dimensions(OutputFormat::Portrait), (1080, 1920));
+    }
+
+    /// De punta a punta con el backend real: graba (solo grabación) un vídeo de la biblioteca, luego una imagen
+    /// y luego una pantalla de pausa con música, y mira el MP4 resultante: colores por fase y audio por fase.
+    /// `STREAMHIVE_BIN=$PWD/target/debug/streamhive cargo test -p streamhive-studio e2e_ -- --ignored --nocapture`
+    /// Necesita ffmpeg y ffprobe.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "necesita STREAMHIVE_BIN, ffmpeg y ~35 s"]
+    async fn e2e_recording_shows_library_video_then_image_then_slate_with_music() {
+        use std::process::Command as Cmd;
+        use streamhive_core::model::{OutputFormat, SlateKind};
+        let dir = std::env::temp_dir().join(format!("sh-e2e-comp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ff = |args: &[&str]| assert!(Cmd::new("ffmpeg").args(["-y", "-loglevel", "error"]).args(args).status().unwrap().success(), "ffmpeg {args:?}");
+        let (clip, pic, song) = (dir.join("clip.mp4"), dir.join("pic.png"), dir.join("song.wav"));
+        ff(&["-f", "lavfi", "-i", "color=c=red:s=640x360:r=30:d=4", "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-pix_fmt", "yuv420p", "-shortest", clip.to_str().unwrap()]);
+        ff(&["-f", "lavfi", "-i", "color=c=0x00c000:s=400x400", "-frames:v", "1", pic.to_str().unwrap()]);
+        ff(&["-f", "lavfi", "-i", "sine=frequency=880:duration=8", song.to_str().unwrap()]);
+
+        let o = crate::launcher::Options { bin: std::env::var("STREAMHIVE_BIN").expect("STREAMHIVE_BIN").into(), data: dir.join("data"), recordings: dir.join("rec"), livekit: None };
+        let backend = crate::launcher::start(o).await.expect("arranque");
+        let c = Client::new(&backend.base).unwrap();
+        c.desktop_enter(&backend.token).await.unwrap();
+        let clip_asset = c.upload_asset(&clip, "video/mp4").await.expect("subir vídeo");
+        let pic_asset = c.upload_asset(&pic, "image/png").await.expect("subir imagen");
+        let song_asset = c.upload_asset(&song, "audio/wav").await.expect("subir audio");
+        let mut slate = c.studio().await.unwrap().slates.pause;
+        slate.style = SlateStyle::Liso;
+        slate.background = "#0000ff".into();
+        slate.title = "Pausa".into();
+        slate.music_asset = Some(song_asset.id.clone());
+        slate.music_volume = 1.0;
+        c.update_slate(SlateKind::Pause, &slate).await.expect("configurar pausa");
+
+        let (frames, bus, status) = (Shared::default(), Arc::new(Bus::default()), Arc::new(std::sync::Mutex::new(None)));
+        let _sup = crate::net::spawn_background(supervise(c.clone(), frames, bus, status.clone()));
+        c.start_recording().await.expect("grabar");
+        // El backend deja en pausa al cambiar de archivo: primero se elige y luego, si toca, se reproduce.
+        let set = |asset: String, playing: bool| {
+            let c = c.clone();
+            async move {
+                let st = c.studio().await.unwrap();
+                let mut p = st.program.clone();
+                p.layout = Layout::Screen;
+                p.content_mode = ContentMode::Full;
+                p.media_asset = Some(asset);
+                p.screen = None;
+                p.playback = streamhive_core::model::Playback { playing: false, position: 0.0, started_at_ms: None, volume: 1.0, looped: true };
+                let p = c.set_program(OutputFormat::Landscape, &p).await.expect("programa");
+                if playing {
+                    let mut q = p.clone();
+                    q.playback.playing = true;
+                    c.set_program(OutputFormat::Landscape, &q).await.expect("reproducir");
+                }
+            }
+        };
+        tokio::time::sleep(Duration::from_secs(4)).await; // el compositor arranca y confirma
+        set(clip_asset.id.clone(), true).await;
+        tokio::time::sleep(Duration::from_secs(8)).await; // fase A: vídeo (con su audio de 440 Hz)
+        set(pic_asset.id.clone(), false).await;
+        tokio::time::sleep(Duration::from_secs(4)).await; // fase B: imagen
+        c.show_slate(SlateKind::Pause).await.expect("mostrar pausa");
+        tokio::time::sleep(Duration::from_secs(5)).await; // fase C: pausa con música
+        c.hide_slate().await.unwrap();
+        assert!(status.lock().unwrap().is_none(), "el compositor no falló durante la grabación: {:?}", status.lock().unwrap());
+        c.stop_recording().await.expect("parar");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        let file = walk(&dir.join("rec")).into_iter().find(|p| p.extension().is_some_and(|e| e == "mp4")).expect("hay un MP4");
+        let probe = Cmd::new("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_type:format=duration", "-of", "default=nw=1"]).arg(&file).output().unwrap();
+        let text = String::from_utf8_lossy(&probe.stdout).to_string();
+        let duration: f64 = text.lines().find_map(|l| l.strip_prefix("duration=")).unwrap().parse().unwrap();
+        assert!(text.contains("codec_type=video") && text.contains("codec_type=audio"), "{text}");
+        eprintln!("duración {duration:.1}s");
+        // Color en un punto (x, y) en el segundo t, en RGB.
+        let colour = |t: f64, x: u32, y: u32| -> [i32; 3] {
+            let o = Cmd::new("ffmpeg").args(["-v", "error", "-ss", &format!("{t:.2}"), "-i"]).arg(&file).args(["-frames:v", "1", "-vf", &format!("crop=8:8:{x}:{y},scale=1:1"), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]).output().unwrap();
+            [o.stdout[0] as i32, o.stdout[1] as i32, o.stdout[2] as i32]
+        };
+        let near = |a: [i32; 3], b: [i32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 40);
+        // Volumen máximo (dB) del tramo [from, from+len].
+        let peak = |from: f64, len: f64| -> f64 {
+            let o = Cmd::new("ffmpeg").args(["-ss", &format!("{from:.2}"), "-t", &format!("{len:.2}"), "-i"]).arg(&file).args(["-vn", "-af", "volumedetect", "-f", "null", "-"]).output().unwrap();
+            let err = String::from_utf8_lossy(&o.stderr).to_string();
+            err.lines().find_map(|l| l.split("max_volume: ").nth(1)).and_then(|v| v.split(' ').next()).and_then(|v| v.parse().ok()).unwrap_or(-91.0)
+        };
+        // La grabación acaba al terminar la fase C (5 s); antes, B (4 s) y A (8 s). Se mira el centro de cada fase.
+        let (a, b, cc) = (duration - 5.0 - 4.0 - 4.0, duration - 5.0 - 2.0, duration - 2.5);
+        let (red, green, blue) = (colour(a, 960, 540), colour(b, 960, 540), colour(cc, 100, 100));
+        eprintln!("picos por segundo: {:?}", (0..duration as u32).map(|t| peak(t as f64, 1.0) as i32).collect::<Vec<_>>());
+        eprintln!("vídeo {red:?} imagen {green:?} pausa {blue:?} | audio vídeo {} dB, imagen {} dB, pausa {} dB", peak(a - 1.0, 2.0), peak(b - 0.5, 1.0), peak(cc - 0.5, 1.5));
+        assert!(near(red, [255, 0, 0]), "fase A: vídeo rojo, fue {red:?}");
+        assert!(near(green, [0, 192, 0]), "fase B: imagen verde, fue {green:?}");
+        assert!(near(blue, [0, 0, 255]), "fase C: pantalla azul, fue {blue:?}");
+        assert!(peak(a - 1.0, 2.0) > -35.0, "suena el audio del vídeo");
+        assert!(peak(cc - 0.5, 1.5) > -35.0, "suena la música de la pausa");
+        assert!(peak(b - 0.5, 1.0) < -50.0, "con la imagen fija no suena nada");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Directo real a dos servidores RTMP locales (horizontal y vertical a la vez) con una pantalla de pausa azul:
+    /// cada receptor debe recibir su resolución (1920×1080 y 1080×1920) con la pantalla y con audio.
+    /// `STREAMHIVE_BIN=$PWD/target/debug/streamhive cargo test -p streamhive-studio e2e_live -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "necesita STREAMHIVE_BIN, ffmpeg y ~40 s"]
+    async fn e2e_live_rtmp_landscape_and_portrait_at_once() {
+        use std::process::{Command as Cmd, Stdio};
+        use streamhive_core::model::{OutputFormat, SlateKind};
+        let dir = std::env::temp_dir().join(format!("sh-e2e-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Receptores: ffmpeg escucha RTMP y guarda lo que llega.
+        let receive = |port: u16, out: &std::path::Path| {
+            Cmd::new("ffmpeg").args(["-y", "-loglevel", "error", "-listen", "1", "-i", &format!("rtmp://127.0.0.1:{port}/live/clave"), "-c", "copy", "-t", "14"]).arg(out).stdin(Stdio::null()).spawn().expect("ffmpeg receptor")
+        };
+        let (land_out, port_out) = (dir.join("land.mkv"), dir.join("port.mkv"));
+        let mut rx = [receive(19351, &land_out), receive(19352, &port_out)];
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let o = crate::launcher::Options { bin: std::env::var("STREAMHIVE_BIN").expect("STREAMHIVE_BIN").into(), data: dir.join("data"), recordings: dir.join("rec"), livekit: None };
+        let backend = crate::launcher::start(o).await.expect("arranque");
+        let c = Client::new(&backend.base).unwrap();
+        c.desktop_enter(&backend.token).await.unwrap();
+        for (format, port) in [(OutputFormat::Landscape, 19351), (OutputFormat::Portrait, 19352)] {
+            c.add_destination(&streamhive_client::NewDestination { platform: "custom".into(), key: "clave".into(), format, name: Some("local".into()), url: Some(format!("rtmp://127.0.0.1:{port}/live")) }).await.expect("destino");
+        }
+        let mut slate = c.studio().await.unwrap().slates.pause;
+        slate.style = SlateStyle::Liso;
+        slate.background = "#0000ff".into();
+        slate.title = "Pausa".into();
+        slate.music_asset = None;
+        c.update_slate(SlateKind::Pause, &slate).await.unwrap();
+
+        let (frames, bus, status) = (Shared::default(), Arc::new(Bus::default()), Arc::new(std::sync::Mutex::new(None)));
+        let _sup = crate::net::spawn_background(supervise(c.clone(), frames, bus, status.clone()));
+        c.start_broadcast(false).await.expect("iniciar directo");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        c.show_slate(SlateKind::Pause).await.unwrap(); // al iniciar el directo el backend limpia la pantalla: se muestra después
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert!(status.lock().unwrap().is_none(), "el compositor no falló: {:?}", status.lock().unwrap());
+        c.stop_broadcast(true).await.ok();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        for r in rx.iter_mut() {
+            let _ = r.kill();
+            let _ = r.wait();
+        }
+        for (file, w, h) in [(&land_out, 1920, 1080), (&port_out, 1080, 1920)] {
+            let probe = Cmd::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0"]).arg(file).output().unwrap();
+            let size = String::from_utf8_lossy(&probe.stdout).trim().to_string();
+            assert_eq!(size, format!("{w},{h}"), "resolución recibida en {file:?}");
+            let o = Cmd::new("ffmpeg").args(["-v", "error", "-sseof", "-2", "-i"]).arg(file).args(["-frames:v", "1", "-vf", "crop=8:8:20:20,scale=1:1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]).output().unwrap();
+            assert!(o.stdout.len() == 3 && o.stdout[2] > 200 && o.stdout[0] < 40, "pantalla azul en {file:?}: {:?}", o.stdout);
+            let audio = Cmd::new("ffprobe").args(["-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name", "-of", "csv=p=0"]).arg(file).output().unwrap();
+            assert!(!audio.stdout.is_empty(), "hay pista de audio en {file:?}");
+            eprintln!("{file:?}: {size} OK");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = vec![];
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() { out.extend(walk(&p)) } else { out.push(p) }
+        }
+        out
     }
 }
