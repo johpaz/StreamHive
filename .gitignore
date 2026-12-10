@@ -31,3 +31,7 @@ StreamingHive.txt
 /output/streamhive-linux-*/
 /output/*.tar.gz
 /sessions/web/studio.css
+
+# Paquete nativo (scripts/package-native.sh): binarios de más de 100 MB; GitHub los rechaza.
+/output/streamhive-native-linux-*/
+/output/streamhive-native-*.tar.gz
