@@ -1,5 +1,6 @@
 //! Pantalla de Ajustes: perfil, cupos, carpeta de grabaciones y monitor de recursos.
 use super::*;
+use gpui::prelude::FluentBuilder as _;
 use crate::capture;
 use streamhive_core::chat::format_bytes;
 use streamhive_core::model::Profile;
@@ -98,13 +99,20 @@ impl Studio {
     }
 
     /// Mientras Ajustes está abierto, actualiza los recursos cada 3 s.
+    /// Cada segundo repinta el cronómetro de la sesión; cada 3 s pide los recursos del equipo (barra de
+    /// estado) y, con Ajustes abierto, también la carpeta de grabaciones.
     pub fn poll_settings(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
+            let mut tick = 0u32;
             loop {
-                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                tick += 1;
                 let open = this.update(cx, |t, cx| {
-                    if t.section == Section::Settings {
+                    if tick % 3 == 1 {
                         t.reload_settings(cx);
+                    }
+                    if t.snapshot.as_ref().and_then(|s| s.broadcast.as_ref()).is_some_and(|b| b.ended.is_none()) {
+                        cx.notify();
                     }
                 });
                 if open.is_err() {
@@ -138,7 +146,39 @@ impl Studio {
     }
 
     fn card(title: &str) -> Div {
-        v_flex().gap_2().p_4().border_1().border_color(rgb(0xd7dde4)).rounded_md().w_full().child(div().font_semibold().child(title.to_owned()))
+        v_flex().gap_2().p_4().border_1().border_color(rgba(0x88888866)).rounded_md().w_full().child(div().font_semibold().child(title.to_owned()))
+    }
+
+    /// Cómo se conectan los invitados: solo este equipo o también la red local (HTTPS con certificado propio).
+    fn guests_card(&self, cx: &mut Context<Self>) -> Div {
+        let t = crate::theme::Tokens::get(cx);
+        let wanted = crate::launcher::lan_enabled();
+        let ip = crate::launcher::lan_ip();
+        let active = self.lan_origin.clone();
+        let mut card = Self::card("Invitados desde otros equipos");
+        card = card.child(div().text_sm().text_color(t.muted).child("Por defecto los enlaces solo funcionan en este equipo. Activa la red local para que invitados conectados al mismo wifi o cable puedan entrar: la app abre una dirección HTTPS propia (los navegadores no dan cámara ni micrófono sin HTTPS)."));
+        card = card.child(h_flex().gap_3().items_center().child(Switch::new("lan-switch").checked(wanted).on_click(cx.listener(|t, v: &bool, _, cx| {
+            if let Err(e) = crate::launcher::set_lan_enabled(*v) {
+                t.error = Some(format!("No se pudo guardar el ajuste: {e}"));
+            }
+            cx.notify();
+        }))).child("Permitir invitados en mi red local"));
+        match (&active, wanted, ip) {
+            (Some(o), true, _) => {
+                card = card
+                    .child(div().text_color(t.ok).child(format!("Activo: los enlaces salen como {o}/join/…")))
+                    .child(div().text_sm().text_color(t.muted).child("La primera vez, el navegador del invitado avisará de que el certificado no es de confianza: debe pulsar «Avanzado» y continuar, o instalar el certificado desde la dirección /ca.pem."))
+                    .child(h_flex().child(Button::new("copy-ca").outline().small().label("Copiar dirección del certificado").on_click({
+                        let ca = format!("{o}/ca.pem");
+                        cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(ca.clone())))
+                    })));
+            }
+            (None, true, None) => card = card.child(div().text_color(t.warn).child("No se detecta ninguna red local: conéctate al wifi o al cable y reinicia la app.")),
+            (None, true, Some(ip)) => card = card.child(div().text_color(t.warn).child(format!("Se activará al reiniciar la app, con la dirección https://{ip}:{}.", crate::launcher::LAN_TLS_PORT))),
+            (Some(_), false, _) => card = card.child(div().text_color(t.warn).child("Se desactivará al reiniciar la app.")),
+            (None, false, _) => card = card.child(div().text_sm().text_color(t.muted).child("Desactivado: solo este equipo.")),
+        }
+        card.child(div().text_sm().text_color(t.muted).child("Fuera de tu red (internet) hace falta publicar la app con un túnel HTTPS; la app no lo instala."))
     }
 
     pub fn settings_view(&self, cx: &mut Context<Self>) -> Div {
@@ -223,6 +263,44 @@ impl Studio {
             None => res = res.child(div().text_sm().opacity(0.7).child("Cargando…")),
         }
 
-        v_flex().gap_4().w_full().max_w(px(640.)).child(div().text_xl().font_semibold().child("Ajustes")).child(profile).child(limits).child(self.devices_card(cx)).child(rec).child(res)
+        let t = crate::theme::Tokens::get(cx);
+        let tabs = ["Perfil y cupos", "Cámara y micrófono", "Grabación", "Equipo", "Invitados", "Apariencia"];
+        let mut nav = v_flex().w(px(190.)).flex_none().gap_1();
+        for (i, name) in tabs.iter().enumerate() {
+            let on = self.settings_tab == i;
+            nav = nav.child(
+                div()
+                    .id(SharedString::from(format!("set-tab-{i}")))
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_color(if on { t.text } else { t.muted })
+                    .when(on, |d| d.bg(t.raised).font_semibold())
+                    .hover(|d| d.bg(t.raised))
+                    .child(*name)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.settings_tab = i;
+                        cx.notify();
+                    })),
+            );
+        }
+        let body = match self.settings_tab {
+            0 => v_flex().gap_4().child(profile).child(limits),
+            1 => v_flex().gap_4().child(self.devices_card(cx)),
+            2 => v_flex().gap_4().child(rec),
+            3 => v_flex().gap_4().child(res),
+            4 => v_flex().gap_4().child(self.guests_card(cx)),
+            _ => {
+                let cur = *cx.global::<crate::theme::Pref>();
+                let mut row = h_flex().gap_2();
+                for (p, label) in [(crate::theme::Pref::System, "Según el sistema"), (crate::theme::Pref::Light, "Claro"), (crate::theme::Pref::Dark, "Oscuro")] {
+                    let b = Button::new(SharedString::from(format!("theme-{}", p.key()))).small().label(label);
+                    row = row.child((if cur == p { b.primary() } else { b.outline() }).on_click(cx.listener(move |_, _, w, cx| crate::theme::set_pref(p, w, cx))));
+                }
+                v_flex().gap_4().child(Self::card("Tema").child(row))
+            }
+        };
+        v_flex().gap_4().w_full().child(div().text_xl().font_semibold().child("Ajustes")).child(h_flex().gap_6().items_start().child(nav).child(body.flex_1().max_w(px(680.))))
     }
 }

@@ -1,16 +1,25 @@
 //! StreamHive Studio (GPUI nativo). Fase 2: pantallas sin medios. Por ahora: inicio de sesión y destinos.
+mod assets;
 mod audio_bus;
+mod shell;
+mod theme;
+mod trace;
+mod ui;
 mod audio_out;
 mod capture;
 mod compositor;
 mod effects;
 mod chat;
+mod destinations;
 mod launcher;
 mod live;
 mod media_play;
+mod sections;
 mod settings;
 mod slate_art;
 mod slates;
+mod studio;
+mod sources;
 mod net;
 mod stage;
 mod text;
@@ -29,7 +38,6 @@ use streamhive_client::{Client, DestinationPatch, Error, Event, NewDestination, 
 use streamhive_core::{
     chat::format_bytes,
     color::hex_to_rgb,
-    focus::focus_after,
     model::{ContentMode, Layout, Program, SlateKind},
     slate::{format_countdown, slate_name},
 };
@@ -84,6 +92,7 @@ struct Preset {
     id: String,
     name: String,
     needs_url: bool,
+    help: String,
 }
 
 struct Studio {
@@ -101,9 +110,8 @@ struct Studio {
     /// Formato del programa que se edita y se ve en el escenario.
     format: OutputFormat,
     /// Modo foco: oculta la barra lateral; entra solo en cada sesión nueva.
-    focus: bool,
-    focus_prev: Option<String>,
-    focus_dismissed: Option<String>,
+    /// Aviso breve de confirmación (por ejemplo, «Enlace copiado»).
+    notice: Option<String>,
     /// Última instantánea del estudio (escenas, programa, participantes…).
     snapshot: Option<Snapshot>,
     /// El canal de eventos está caído: lo que se ve puede estar desactualizado.
@@ -131,6 +139,15 @@ struct Studio {
     effect: Arc<std::sync::Mutex<effects::Effect>>,
     effect_choice: String,
     cam_choice: Option<u32>,
+    /// Modo estudio: lo que se edita va a `preview` y no sale al aire hasta pasarlo.
+    studio_mode: bool,
+    fake_tick: u32,
+    /// Dirección HTTPS para invitados de la red local (modo activo en este arranque).
+    lan_origin: Option<String>,
+    program_inflight: bool,
+    program_pending: Option<(OutputFormat, Program)>,
+    settings_tab: usize,
+    preview: Option<Program>,
     mic_choice: Option<String>,
     livekit_port: Option<u16>,
     chat: chat::ChatState,
@@ -199,7 +216,7 @@ impl Studio {
             }
         })
         .detach();
-        Self { client: None, _backend: None, screen: Screen::Connecting, busy: false, error: None, password, name, url, key, section: Section::Studio, format: OutputFormat::Landscape, focus: false, focus_prev: None, focus_dismissed: None, snapshot: None, offline: false, scene_name, win: window.window_handle(), live: None, images: Default::default(), media_error: None, cam: None, mic: None, media_busy: false, bus: Default::default(), compositor: None, compositor_status: Default::default(), idle_ticks: 0, last_frame: Default::default(), cam_choice: None, effect: Arc::new(std::sync::Mutex::new(effects::Effect::Off)), effect_choice: "off".into(), mic_choice: None, livekit_port: None, chat: Default::default(), slate_form, settings: Default::default(), profile_name, profile_studio, profile_title, rec_path, chat_input, chat_scroll: ScrollHandle::new(), seen: HashSet::new(), seen_ready: false, chimed: HashSet::new(), recordings: vec![], invitations: vec![], new_link: None, rows: vec![], presets: vec![], max: 5, platform: "custom".into() }
+        Self { client: None, _backend: None, screen: Screen::Connecting, busy: false, error: None, password, name, url, key, section: Section::Studio, format: OutputFormat::Landscape, notice: None, snapshot: None, offline: false, scene_name, win: window.window_handle(), live: None, images: Default::default(), media_error: None, cam: None, mic: None, media_busy: false, bus: Default::default(), compositor: None, compositor_status: Default::default(), idle_ticks: 0, last_frame: Default::default(), cam_choice: None, studio_mode: false, fake_tick: 0, lan_origin: None, program_inflight: false, program_pending: None, settings_tab: 0, preview: None, effect: Arc::new(std::sync::Mutex::new(effects::Effect::Off)), effect_choice: "off".into(), mic_choice: None, livekit_port: None, chat: Default::default(), slate_form, settings: Default::default(), profile_name, profile_studio, profile_title, rec_path, chat_input, chat_scroll: ScrollHandle::new(), seen: HashSet::new(), seen_ready: false, chimed: HashSet::new(), recordings: vec![], invitations: vec![], new_link: None, rows: vec![], presets: vec![], max: 5, platform: "custom".into() }
     }
 
     /// Ejecuta una llamada de red y, al terminar, aplica el resultado en la vista.
@@ -242,6 +259,7 @@ impl Studio {
                     Ok(client) => {
                         let token = backend.token.clone();
                         t.livekit_port = backend.livekit_port;
+                        t.lan_origin = backend.lan_origin.clone();
                         t.client = Some(client);
                         t._backend = Some(backend);
                         t.enter(token, cx);
@@ -384,6 +402,8 @@ impl Studio {
             return;
         }
         self.media_busy = true;
+        let began = std::time::Instant::now();
+        trace::log(format!("cámara: {}", if self.cam.is_some() { "apagando" } else { "encendiendo" }));
         let (room, frames, current, choice, effect) = (live.room.clone(), live.frames.clone(), self.cam.take(), self.cam_choice, self.effect.clone());
         cx.spawn(async move |this, cx| {
             let r = net::run(async move {
@@ -418,6 +438,7 @@ impl Studio {
             .await;
             this.update(cx, |t, cx| {
                 t.media_busy = false;
+                trace::log(format!("cámara: terminó en {} ms (ok: {})", began.elapsed().as_millis(), matches!(r, Some(Ok(_)))));
                 match r {
                     Some(Ok(c)) => t.cam = c,
                     Some(Err(e)) => t.media_error = Some(e),
@@ -485,12 +506,40 @@ impl Studio {
     }
 
     fn pump_frames(&mut self, cx: &mut Context<Self>) {
+        if trace::enabled() {
+            // Vigilante: si el hilo de la interfaz tarda mucho en atender un temporizador de 100 ms, estuvo bloqueado.
+            cx.spawn(async move |this, cx| {
+                let mut last = std::time::Instant::now();
+                loop {
+                    cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                    let gap = last.elapsed().as_millis();
+                    last = std::time::Instant::now();
+                    if gap > 400 {
+                        trace::log(format!("el hilo de la interfaz estuvo bloqueado {} ms", gap - 100));
+                    }
+                    if this.update(cx, |_, _| {}).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(33)).await;
+                cx.background_executor().timer(std::time::Duration::from_millis(66)).await;
                 let alive = this
                     .update(cx, |t, cx| {
                         let Some(live) = &t.live else { return };
+                        // Solo pruebas de rendimiento: imita una cámara de 1280x720 a 30 cuadros sin usar el hardware.
+                        if std::env::var_os("STREAMHIVE_FAKE_CAMERA").is_some() {
+                            t.fake_tick = t.fake_tick.wrapping_add(1);
+                            let v = (t.fake_tick % 200) as u8;
+                            let mut s = live.frames.lock().unwrap();
+                            s.latest.insert("host".into(), Arc::new(live::Frame { width: 1280, height: 720, bgra: vec![v; 1280 * 720 * 4] }));
+                            if !s.fresh.iter().any(|x| x == "host") {
+                                s.fresh.push("host".into());
+                            }
+                        }
                         let (fresh, gone): (Vec<(String, Arc<live::Frame>)>, Vec<String>) = {
                             let mut s = live.frames.lock().unwrap();
                             let ids = std::mem::take(&mut s.fresh);
@@ -511,8 +560,13 @@ impl Studio {
                             old.extend(t.images.remove(&id));
                             t.last_frame.remove(&id);
                         }
+                        // El vídeo solo se dibuja en Estudio: en otras secciones no se gasta CPU ni GPU en él.
+                        let visible = t.section == Section::Studio && t.screen == Screen::Main;
                         for (id, f) in fresh {
                             t.last_frame.insert(id.clone(), std::time::Instant::now());
+                            if !visible {
+                                continue;
+                            }
                             if let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.bgra.clone()) {
                                 let img = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
                                 old.extend(t.images.insert(id, img));
@@ -526,7 +580,9 @@ impl Studio {
                             }
                         })
                         .ok();
-                        cx.notify();
+                        if visible {
+                            cx.notify();
+                        }
                     })
                     .is_ok();
                 if !alive {
@@ -597,10 +653,6 @@ impl Studio {
 
     fn apply(&mut self, (d, s, recordings, invitations): All) {
         self.load(&d);
-        // Sesión en marcha (directo o grabación) para decidir el modo foco.
-        let session = s.broadcast.as_ref().filter(|b| b.ended.is_none()).map(|b| b.id.clone());
-        self.focus = focus_after(self.focus, self.focus_prev.as_deref(), session.as_deref(), self.focus_dismissed.as_deref());
-        self.focus_prev = session;
         let waiting: Vec<_> = s.participants.iter().filter(|p| p.status == "waiting").collect();
         if !self.seen_ready {
             self.seen = waiting.iter().map(|p| p.id.clone()).collect();
@@ -624,10 +676,68 @@ impl Studio {
     /// Cambia el programa del formato actual. El servidor valida y sube la revisión; un conflicto
     /// (por ejemplo, más personas que el cupo) se muestra como error.
     fn edit_program(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Program)) {
-        let Some(mut p) = self.program() else { return };
+        let Some(mut p) = self.working_program() else { return };
         edit(&mut p);
-        let (c, format) = (self.c(), self.format);
-        self.call(cx, async move { c.set_program(format, &p).await }, |_, _, _| {});
+        if self.studio_mode {
+            // Modo estudio: solo cambia la vista previa; el servidor no se entera hasta «Pasar al aire».
+            self.preview = Some(p);
+            cx.notify();
+            return;
+        }
+        // Respuesta inmediata: se ve el cambio al instante y el servidor lo confirma después.
+        self.set_local_program(self.format, p.clone());
+        if self.program_inflight {
+            // Ya hay un envío en curso: este se manda al terminar, con la revisión nueva (si no, chocaría).
+            self.program_pending = Some((self.format, p));
+            cx.notify();
+            return;
+        }
+        self.send_program(self.format, p, cx);
+    }
+
+    fn set_local_program(&mut self, format: OutputFormat, p: Program) {
+        if let Some(s) = self.snapshot.as_mut() {
+            if format == OutputFormat::Portrait {
+                s.portrait_program = p;
+            } else {
+                s.program = p;
+            }
+        }
+    }
+
+    fn send_program(&mut self, format: OutputFormat, p: Program, cx: &mut Context<Self>) {
+        self.program_inflight = true;
+        let c = self.c();
+        cx.spawn(async move |this, cx| {
+            let result = net::run(async move { c.set_program(format, &p).await }).await;
+            this.update(cx, |t, cx| {
+                t.program_inflight = false;
+                match result {
+                    Some(Ok(saved)) => {
+                        // Si hay otro cambio esperando, sale ya con la revisión que acaba de dar el servidor.
+                        if let Some((f, mut next)) = t.program_pending.take() {
+                            next.revision = saved.revision;
+                            t.set_local_program(f, next.clone());
+                            t.send_program(f, next, cx);
+                        } else {
+                            t.set_local_program(format, saved);
+                        }
+                    }
+                    other => {
+                        t.program_pending = None;
+                        t.error = Some(match other {
+                            Some(Err(e)) => message(&e),
+                            _ => "La operación se interrumpió".into(),
+                        });
+                        // El servidor manda: se recupera el estado real.
+                        t.reload_quietly(cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
     /// Pone a alguien de protagonista (y en pantalla, si no lo estaba).
     fn make_lead(&mut self, id: String, cx: &mut Context<Self>) {
@@ -694,7 +804,19 @@ impl Studio {
     fn create_invitation(&mut self, cx: &mut Context<Self>) {
         let c = self.c();
         self.call(cx, async move { c.create_invitation().await }, |t, inv, cx| {
+            // Se copia sola al portapapeles: pegar y enviar por el medio que prefieras.
+            cx.write_to_clipboard(ClipboardItem::new_string(inv.url.clone()));
+            t.notice = Some("Enlace de invitación copiado: pégalo en un mensaje para tu invitado".into());
             t.new_link = Some(inv.url);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(6)).await;
+                this.update(cx, |t, cx| {
+                    t.notice = None;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
             t.refresh(cx);
         });
     }
@@ -715,7 +837,7 @@ impl Studio {
             .unwrap_or_default();
         self.presets = v["presets"]
             .as_array()
-            .map(|a| a.iter().map(|p| Preset { id: text(p, "id"), name: text(p, "name"), needs_url: p["needs_url"].as_bool().unwrap_or(false) }).collect())
+            .map(|a| a.iter().map(|p| Preset { id: text(p, "id"), name: text(p, "name"), needs_url: p["needs_url"].as_bool().unwrap_or(false), help: text(p, "help") }).collect())
             .unwrap_or_default();
         self.max = v["max"].as_u64().unwrap_or(5) as usize;
     }
@@ -757,33 +879,33 @@ impl Studio {
             .child(Button::new("login").primary().label("Entrar").loading(self.busy).on_click(cx.listener(|t, _, _, cx| t.login(cx))))
     }
 
-    fn scenes_view(&self, cx: &mut Context<Self>) -> Div {
-        let scenes = self.snapshot.as_ref().map(|s| s.scenes.clone()).unwrap_or_default();
-        let list = scenes.iter().fold(v_flex().gap_2(), |col, sc| {
-            let (a, u, d) = (sc.id.clone(), sc.id.clone(), sc.id.clone());
-            col.child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().flex_1().child(format!("{} · {}", sc.name, if sc.format == OutputFormat::Portrait { "vertical" } else { "horizontal" })))
-                    .child(Button::new(SharedString::from(format!("act-{}", sc.id))).primary().small().label("Activar").on_click(cx.listener(move |t, _, _, cx| t.scene_op(a.clone(), SceneOp::Activate, cx))))
-                    .child(Button::new(SharedString::from(format!("upd-{}", sc.id))).outline().small().label("Actualizar").on_click(cx.listener(move |t, _, _, cx| t.scene_op(u.clone(), SceneOp::Update, cx))))
-                    .child(Button::new(SharedString::from(format!("rm-{}", sc.id))).danger().small().label("Quitar").on_click(cx.listener(move |t, _, _, cx| t.scene_op(d.clone(), SceneOp::Delete, cx)))),
-            )
-        });
-        v_flex()
-            .gap_4()
-            .w(px(640.))
-            .child(div().text_xl().font_semibold().child("Escenas"))
-            .child(if scenes.is_empty() { div().child("Aún no hay escenas guardadas.") } else { div().child(list) })
-            .child(div().font_semibold().child("Guardar el programa actual"))
-            .child(Input::new(&self.scene_name))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(Button::new("save-h").primary().label("Guardar horizontal").disabled(self.busy).on_click(cx.listener(|t, _, w, cx| t.save_scene(OutputFormat::Landscape, w, cx))))
-                    .child(Button::new("save-v").outline().label("Guardar vertical").disabled(self.busy).on_click(cx.listener(|t, _, w, cx| t.save_scene(OutputFormat::Portrait, w, cx)))),
-            )
+    /// Atajos globales. Con un campo de texto enfocado las teclas sin Ctrl no se tocan.
+    fn shortcut(&mut self, e: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        if self.screen != Screen::Main {
+            return;
+        }
+        let k = &e.keystroke;
+        if !k.modifiers.control {
+            return;
+        }
+        match (k.key.as_str(), k.modifiers.shift) {
+            ("e", false) => self.toggle_studio_mode(cx),
+            ("m", false) => self.toggle_mic(cx),
+            ("r", false) if self.snapshot.as_ref().is_some_and(|s| s.broadcast.as_ref().is_none_or(|b| b.ended.is_some())) => self.broadcast(Broadcast::Record, cx),
+            ("l", true) => {
+                let live = self.snapshot.as_ref().and_then(|s| s.broadcast.as_ref()).is_some_and(|b| b.ended.is_none());
+                self.broadcast(if live { Broadcast::Stop } else { Broadcast::Live }, cx)
+            }
+            ("enter", false) if self.studio_mode => self.take_to_air(cx),
+            (d @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"), false) => {
+                let n = d.parse::<usize>().unwrap_or(1) - 1;
+                let id = self.snapshot.as_ref().and_then(|s| s.scenes.iter().filter(|sc| sc.format == self.format).nth(n).map(|sc| sc.id.clone()));
+                if let Some(id) = id {
+                    self.activate_scene(id, cx);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn name_of(&self, id: &str) -> String {
@@ -796,272 +918,11 @@ impl Studio {
         }
         "Invitado".into()
     }
-
-    fn stage_view(&self) -> Div {
-        let Some(p) = self.program() else { return div() };
-        let (w, h) = if self.format == OutputFormat::Portrait { (200., 356.) } else { (480., 270.) };
-        let c = hex_to_rgb(&p.background);
-        let bg = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32;
-        let mut stage = div().relative().w(px(w)).h(px(h)).bg(rgb(bg)).border_1().border_color(rgb(0x3a4654)).rounded_md().overflow_hidden();
-        for t in stage::tiles(&p, self.format) {
-            let (label, fill) = match &t.kind {
-                TileKind::Camera(id) => (self.name_of(id), 0x2b6cb0),
-                TileKind::Content => ("Contenido".to_string(), 0x4a5568),
-            };
-            let r = t.rect;
-            let stale = match &t.kind {
-                TileKind::Camera(id) => self.last_frame.get(id).is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(3)),
-                TileKind::Content => false,
-            };
-            let video = match &t.kind {
-                TileKind::Camera(id) => self.images.get(id).cloned(),
-                TileKind::Content => None,
-            };
-            stage = stage.child(
-                div()
-                    .absolute()
-                    .left(px((r.left / 100.0 * w as f64) as f32))
-                    .top(px((r.top / 100.0 * h as f64) as f32))
-                    .w(px((r.width / 100.0 * w as f64) as f32))
-                    .h(px((r.height / 100.0 * h as f64) as f32))
-                    .bg(rgb(fill))
-                    .rounded_sm()
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(gpui::white())
-                    .children(video.clone().map(|i| gpui::img(i).absolute().size_full().object_fit(ObjectFit::Cover)))
-                    .children(stale.then(|| div().absolute().size_full().bg(rgba(0x000000aa)).flex().items_center().justify_center().child("Sin señal")))
-                    .child(if video.is_some() { div().absolute().bottom_1().left_2().px_1().bg(rgba(0x00000099)).rounded_sm().child(label) } else { div().child(label) }),
-            );
-        }
-        if p.identities.is_empty() && p.layout != Layout::Screen {
-            stage = stage.flex().items_center().justify_center().text_color(rgb(0x8a97a6)).child("Sin personas en pantalla");
-        }
-        v_flex().gap_1().child(stage).child(div().text_xs().opacity(0.6).child(match (&self.live, &self.media_error) {
-            (Some(_), Some(e)) => format!("Medios: {e}"),
-            (Some(_), None) => "Video en vivo de los participantes".to_string(),
-            (None, Some(e)) => format!("Sin video: {e}"),
-            (None, None) => "Conectando los medios…".to_string(),
-        }))
-    }
-
-    fn studio_view(&self, cx: &mut Context<Self>) -> Div {
-        let Some(p) = self.program() else { return v_flex().child("Cargando…") };
-        let snap = self.snapshot.as_ref().unwrap();
-        // Emisión
-        let session = snap.broadcast.as_ref().filter(|b| b.ended.is_none());
-        let status = match session {
-            None => "Fuera del aire".to_string(),
-            Some(b) => format!("{}{}{}", b.status, if b.live { " · en directo" } else { "" }, if b.recording { " · grabando" } else { "" }),
-        };
-        let btn = |id: &'static str, label: &'static str, what: Broadcast, primary: bool, cx: &mut Context<Self>| {
-            let b = Button::new(id).label(label).disabled(self.busy);
-            (if primary { b.primary() } else { b.outline() }).on_click(cx.listener(move |t, _, _, cx| t.broadcast(what, cx)))
-        };
-        let controls = h_flex()
-            .gap_2()
-            .flex_wrap()
-            .items_center()
-            .child(div().font_semibold().child(status))
-            .child(div().flex_1())
-            .child(btn("go-live", "Iniciar directo", Broadcast::Live, true, cx))
-            .child(btn("go-rec", "Grabar", Broadcast::Record, false, cx))
-            .child(btn("go-stop", "Terminar", Broadcast::Stop, false, cx))
-            .child(Button::new("cam").outline().label(if self.cam.is_some() { "Apagar cámara" } else { "Encender cámara" }).disabled(self.live.is_none() || self.media_busy).on_click(cx.listener(|t, _, _, cx| t.toggle_camera(cx))))
-            .child(Button::new("mic").outline().label(match &self.mic { Some(m) => format!("Apagar micrófono · {}%", m.level.load(std::sync::atomic::Ordering::Relaxed) / 10), None => "Encender micrófono".into() }).disabled(self.live.is_none() || self.media_busy).on_click(cx.listener(|t, _, _, cx| t.toggle_mic(cx))))
-            .child(Button::new("focus").outline().label(if self.focus { "Salir del foco" } else { "Modo foco" }).on_click(cx.listener(|t, _, _, cx| {
-                t.focus = !t.focus;
-                t.focus_dismissed = if t.focus { None } else { t.focus_prev.clone() };
-                cx.notify();
-            })));
-        // Composición y formato
-        let layouts = [(Layout::Grid, "Cuadrícula"), (Layout::Spotlight, "Protagonista"), (Layout::Featured, "Con acompañantes"), (Layout::Screen, "Contenido")];
-        let layout_row = layouts.into_iter().enumerate().fold(h_flex().gap_2().flex_wrap(), |row, (i, (layout, label))| {
-            let b = Button::new(SharedString::from(format!("lay-{i}"))).small().label(label);
-            let b = if p.layout == layout { b.primary() } else { b.outline() };
-            row.child(b.on_click(cx.listener(move |t, _, _, cx| t.edit_program(cx, |p| p.layout = layout.clone()))))
-        });
-        let modes = [(ContentMode::Side, "Al lado"), (ContentMode::Pip, "Imagen en imagen"), (ContentMode::Full, "Solo contenido")];
-        let mode_row = modes.into_iter().enumerate().fold(h_flex().gap_2().flex_wrap(), |row, (i, (mode, label))| {
-            let b = Button::new(SharedString::from(format!("mode-{i}"))).small().label(label);
-            let b = if p.content_mode == mode { b.primary() } else { b.outline() };
-            row.child(b.on_click(cx.listener(move |t, _, _, cx| t.edit_program(cx, |p| p.content_mode = mode.clone()))))
-        });
-        let formats = h_flex().gap_2().children([(OutputFormat::Landscape, "Horizontal"), (OutputFormat::Portrait, "Vertical")].map(|(f, label)| {
-            let b = Button::new(SharedString::from(format!("fmt-{label}"))).small().label(label);
-            let b = if self.format == f { b.primary() } else { b.outline() };
-            b.on_click(cx.listener(move |t, _, _, cx| {
-                t.format = f;
-                cx.notify();
-            }))
-        }));
-        // Participantes: el anfitrión y quienes entraron por invitación.
-        let mut people: Vec<(String, String, String)> = vec![("host".into(), self.name_of("host"), "admitted".into())];
-        people.extend(snap.participants.iter().map(|q| (q.id.clone(), self.name_of(&q.id), q.status.clone())));
-        let rows = people.into_iter().fold(v_flex().gap_2(), |col, (id, name, status)| {
-            let on = p.identities.contains(&id);
-            let (a, b, c2, d, lead) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
-            let is_lead = p.spotlight.as_deref() == Some(id.as_str());
-            let mut row = h_flex().gap_2().items_center().child(div().flex_1().child(format!("{name}{}", if status == "waiting" { " · en espera" } else { "" })));
-            if status == "waiting" {
-                row = row.child(Button::new(SharedString::from(format!("adm-{id}"))).primary().small().label("Admitir").on_click(cx.listener(move |t, _, _, cx| t.participant(a.clone(), ParticipantAction::Admit, cx))));
-            } else {
-                row = row.child(Button::new(SharedString::from(format!("scr-{id}"))).small().label(if on { "Quitar de pantalla" } else { "Poner en pantalla" }).outline().on_click(cx.listener(move |t, _, _, cx| t.toggle_on_screen(b.clone(), cx))));
-                row = row.child(Button::new(SharedString::from(format!("lead-{id}"))).small().ghost().label(if is_lead { "Protagonista ✓" } else { "Protagonista" }).on_click(cx.listener(move |t, _, _, cx| t.make_lead(lead.clone(), cx))));
-                if id != "host" {
-                    row = row.child(Button::new(SharedString::from(format!("wt-{id}"))).small().ghost().label("A espera").on_click(cx.listener(move |t, _, _, cx| t.participant(c2.clone(), ParticipantAction::Wait, cx))));
-                }
-            }
-            if id != "host" {
-                row = row.child(Button::new(SharedString::from(format!("rm-p-{id}"))).small().danger().label("Retirar").on_click(cx.listener(move |t, _, _, cx| t.participant(d.clone(), ParticipantAction::Remove, cx))));
-            }
-            col.child(row)
-        });
-        // Pantallas de inicio, pausa y fin
-        let air = snap.active_slate.as_ref().map(|a| slate_name(a.kind));
-        let slates = h_flex()
-            .gap_2()
-            .items_center()
-            .children([SlateKind::Start, SlateKind::Pause, SlateKind::End].map(|k| {
-                let b = Button::new(SharedString::from(format!("sl-{}", slate_name(k)))).small().label(slate_name(k));
-                (if air == Some(slate_name(k)) { b.primary() } else { b.outline() }).on_click(cx.listener(move |t, _, _, cx| t.slate(Some(k), cx)))
-            }))
-            .child(Button::new("sl-hide").small().ghost().label("Ocultar").disabled(air.is_none()).on_click(cx.listener(|t, _, _, cx| t.slate(None, cx))));
-        let quick: Vec<_> = snap.scenes.iter().filter(|sc| sc.format == self.format).collect();
-        let scenes_row = quick.iter().fold(h_flex().gap_2().flex_wrap(), |row, sc| {
-            let id = sc.id.clone();
-            row.child(Button::new(SharedString::from(format!("qs-{}", sc.id))).small().outline().label(sc.name.clone()).on_click(cx.listener(move |t, _, _, cx| t.scene_op(id.clone(), SceneOp::Activate, cx))))
-        });
-        v_flex()
-            .gap_4()
-            .w_full()
-            .max_w(px(860.))
-            .child(controls)
-            .children((!quick.is_empty()).then(|| v_flex().gap_2().child(div().font_semibold().child("Escenas")).child(scenes_row)))
-            .child(h_flex().gap_6().flex_wrap().items_start().child(self.stage_view()).child(v_flex().gap_3().w(px(320.)).child(div().font_semibold().child("Formato")).child(formats).child(div().font_semibold().child("Composición")).child(layout_row).child(div().font_semibold().child("Contenido")).child(mode_row).child(div().font_semibold().child("Pantallas")).child(slates)))
-            .child(div().font_semibold().child("Personas"))
-            .child(rows)
-    }
-
-    fn recordings_view(&self, cx: &mut Context<Self>) -> Div {
-        let list = self.recordings.iter().fold(v_flex().gap_2(), |col, r| {
-            let id = r["id"].as_str().unwrap_or_default().to_owned();
-            let detail = format!("{} · {} · {}", format_bytes(r["bytes"].as_u64().unwrap_or(0)), format_countdown(r["duration"].as_f64().unwrap_or(0.0)), r["status"].as_str().unwrap_or(""));
-            col.child(
-                h_flex().gap_2().items_center().child(
-                    v_flex().flex_1().child(r["filename"].as_str().unwrap_or("").to_owned()).child(div().text_sm().opacity(0.7).child(detail)).child(div().text_sm().opacity(0.7).child(r["location"].as_str().unwrap_or("").to_owned())),
-                )
-                .child(Button::new(SharedString::from(format!("rec-{id}"))).danger().small().label("Quitar").on_click(cx.listener(move |t, _, _, cx| t.delete_recording(id.clone(), cx)))),
-            )
-        });
-        v_flex().gap_4().w(px(640.)).child(div().text_xl().font_semibold().child("Grabaciones")).child(if self.recordings.is_empty() { div().child("Aún no hay grabaciones.") } else { div().child(list) })
-    }
-
-    fn invitations_view(&self, cx: &mut Context<Self>) -> Div {
-        let list = self.invitations.iter().fold(v_flex().gap_2(), |col, i| {
-            let id = i.id.clone();
-            let state = if i.revoked { "revocada" } else { "vigente" };
-            col.child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().flex_1().child(format!("Invitación {} · {state}", &i.id[..i.id.len().min(8)])))
-                    .child(Button::new(SharedString::from(format!("inv-{}", i.id))).danger().small().label("Revocar").disabled(i.revoked).on_click(cx.listener(move |t, _, _, cx| t.revoke_invitation(id.clone(), cx)))),
-            )
-        });
-        let link = self.new_link.clone().map(|url| {
-            let copy = url.clone();
-            v_flex()
-                .gap_2()
-                .child(div().font_semibold().child("Enlace nuevo (cópialo ahora: no volverá a mostrarse)"))
-                .child(div().text_sm().child(url))
-                .child(Button::new("copy-link").outline().small().label("Copiar enlace").on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())))))
-        });
-        v_flex()
-            .gap_4()
-            .w(px(640.))
-            .child(div().text_xl().font_semibold().child("Invitaciones"))
-            .child(Button::new("new-invite").primary().label("Crear enlace de invitación").disabled(self.busy).on_click(cx.listener(|t, _, _, cx| t.create_invitation(cx))))
-            .children(link)
-            .child(if self.invitations.is_empty() { div().child("Aún no hay invitaciones.") } else { div().child(list) })
-    }
-
-    fn sidebar(&self, cx: &mut Context<Self>) -> Div {
-        let item = |id: &'static str, label: &'static str, section: Section, cx: &mut Context<Self>| {
-            let b = Button::new(id).label(label).w_full();
-            let b = if self.section == section { b.primary() } else { b.ghost() };
-            b.on_click(cx.listener(move |t, _, _, cx| {
-                t.section = section;
-                t.error = None;
-                cx.notify();
-            }))
-        };
-        v_flex()
-            .w(px(180.))
-            .h_full()
-            .p_3()
-            .gap_1()
-            .child(div().font_semibold().pb_2().child("StreamHive"))
-            .child(item("nav-studio", "Estudio", Section::Studio, cx))
-            .child(item("nav-dest", "Destinos", Section::Destinations, cx))
-            .child(item("nav-scenes", "Escenas", Section::Scenes, cx))
-            .child(item("nav-rec", "Grabaciones", Section::Recordings, cx))
-            .child(item("nav-inv", "Invitaciones", Section::Invitations, cx))
-            .child(item("nav-chat", "Chat", Section::Chat, cx))
-            .child({
-                let b = Button::new("nav-slates").label("Pantallas").w_full();
-                (if self.section == Section::Slates { b.primary() } else { b.ghost() }).on_click(cx.listener(|t, _, w, cx| t.open_slate(t.slate_form.kind, w, cx)))
-            })
-            .child({
-                let b = Button::new("nav-settings").label("Ajustes").w_full();
-                (if self.section == Section::Settings { b.primary() } else { b.ghost() }).on_click(cx.listener(|t, _, w, cx| t.open_settings(w, cx)))
-            })
-            .child(div().flex_1())
-            .children(self.offline.then(|| div().text_sm().text_color(gpui::red()).child("Sin conexión: los datos pueden estar desactualizados")))
-    }
-
-    fn destinations_view(&self, cx: &mut Context<Self>) -> Div {
-        let list = self.rows.iter().fold(v_flex().gap_2(), |col, r| {
-            let (id, id2, on) = (r.id.clone(), r.id.clone(), r.enabled);
-            col.child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(div().flex_1().child(format!("{} · {} · {}", r.name, r.platform, if r.format == "portrait" { "vertical" } else { "horizontal" })))
-                    .child(Switch::new(SharedString::from(format!("on-{}", r.id))).checked(on).on_click(cx.listener(move |t, v: &bool, _, cx| t.toggle(id.clone(), *v, cx))))
-                    .child(Button::new(SharedString::from(format!("del-{}", r.id))).danger().small().label("Quitar").on_click(cx.listener(move |t, _, _, cx| t.remove(id2.clone(), cx)))),
-            )
-        });
-        let needs_url = self.presets.iter().find(|p| p.id == self.platform).is_none_or(|p| p.needs_url);
-        let presets = self.presets.iter().chain(std::iter::once(&Preset { id: "custom".into(), name: "Personalizado".into(), needs_url: true })).fold(h_flex().gap_2().flex_wrap(), |row, p| {
-            let id = p.id.clone();
-            let b = Button::new(SharedString::from(format!("p-{}", p.id))).small().label(p.name.clone());
-            let b = if self.platform == p.id { b.primary() } else { b.outline() };
-            row.child(b.on_click(cx.listener(move |t, _, _, cx| {
-                t.platform = id.clone();
-                cx.notify();
-            })))
-        });
-        let full = self.rows.len() >= self.max;
-        v_flex()
-            .gap_4()
-            .w(px(640.))
-            .child(div().text_xl().font_semibold().child("Destinos de transmisión"))
-            .child(if self.rows.is_empty() { div().child("Aún no hay destinos.") } else { div().child(list) })
-            .child(div().font_semibold().child("Añadir destino"))
-            .child(presets)
-            .child(Input::new(&self.name))
-            .children(needs_url.then(|| Input::new(&self.url)))
-            .child(Input::new(&self.key))
-            .child(Button::new("add").primary().label(if full { "Máximo de destinos alcanzado" } else { "Añadir" }).disabled(full || self.busy).on_click(cx.listener(|t, _, w, cx| t.add(w, cx))))
-    }
 }
 
 impl Render for Studio {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let started = std::time::Instant::now();
         let content = match self.screen {
             Screen::Connecting => v_flex().child("Conectando…"),
             Screen::Failed => v_flex().child(div().text_xl().child("No se pudo iniciar StreamHive")),
@@ -1077,38 +938,27 @@ impl Render for Studio {
                 Section::Slates => self.slates_view(cx),
             },
         };
-        let page = v_flex()
-            .id("page")
-            .overflow_y_scroll()
-            .flex_1()
-            .h_full()
-            .p_8()
-            .gap_4()
-            .items_center()
-            .child(content)
-            .children(self.error.clone().map(|e| div().text_color(gpui::red()).child(e)));
-        let main = if self.screen == Screen::Main && !self.focus { h_flex().flex_1().min_h_0().child(self.sidebar(cx)).child(page) } else { h_flex().flex_1().min_h_0().child(page) };
-        // La alerta de llegada se ve en todas las secciones y también en modo foco.
-        let alerts = if self.screen == Screen::Main { self.arrivals() } else { vec![] };
-        let banner = alerts.into_iter().fold(v_flex(), |col, w| {
-            let (a, d) = (w.id.clone(), w.id.clone());
-            col.child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .px_4()
-                    .py_2()
-                    .bg(rgb(0xfff4d6))
-                    .text_color(rgb(0x3d2f00))
-                    .child(div().flex_1().child(format!("{} espera para entrar", w.name)))
-                    .child(Button::new(SharedString::from(format!("al-adm-{}", w.id))).primary().small().label("Admitir").on_click(cx.listener(move |t, _, _, cx| {
-                        t.participant(a.clone(), ParticipantAction::Admit, cx);
-                        t.dismiss_arrival(a.clone(), cx);
-                    })))
-                    .child(Button::new(SharedString::from(format!("al-ok-{}", w.id))).ghost().small().label("Descartar").on_click(cx.listener(move |t, _, _, cx| t.dismiss_arrival(d.clone(), cx)))),
-            )
-        });
-        v_flex().size_full().child(banner).child(main)
+        if trace::enabled() && started.elapsed().as_millis() > 30 {
+            trace::log(format!("vista de contenido lenta: {} ms", started.elapsed().as_millis()));
+        }
+        let t = theme::Tokens::get(cx);
+        let page = v_flex().id("page").overflow_y_scroll().flex_1().h_full().p_8().gap_4().items_center().child(content);
+        let chrome = self.screen == Screen::Main;
+        let main = if chrome { h_flex().flex_1().min_h_0().child(self.rail(&t, cx)).child(page) } else { h_flex().flex_1().min_h_0().child(page) };
+        v_flex()
+            .size_full()
+            .relative()
+            .bg(t.bg)
+            .text_color(t.text)
+            .id("root")
+            .capture_any_mouse_down(|e, _, _| trace::log(format!("clic ({:?}) en {:?}", e.button, e.position)))
+            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| this.shortcut(e, cx)))
+            .child(gpui_component::TitleBar::new().bg(t.surface).border_b_1().border_color(t.border).children(chrome.then(|| self.topbar(&t, cx))))
+            .children((chrome && self.offline).then(|| div().px_3().py_1().bg(theme::Tokens::tint(t.warn, 0.18)).text_color(t.warn).text_sm().child("Sin conexión con el servidor: lo que ves puede estar desactualizado.")))
+            .child(main)
+            .children(chrome.then(|| self.statusbar(&t)))
+            // Los avisos se ven en todas las secciones y también en modo foco.
+            .child(self.toasts(&t, cx))
     }
 }
 
@@ -1124,16 +974,20 @@ fn main() {
     // Con STREAMHIVE_URL se conecta a un servidor existente (remoto o en LAN); sin ella, la app
     // lanza su propio backend y entra sola.
     let remote = std::env::var("STREAMHIVE_URL").ok().map(|u| Client::new(&u).expect("STREAMHIVE_URL no es una URL válida"));
-    Application::new().run(move |cx: &mut App| {
+    Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
         gpui_component::init(cx);
         let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions { title: Some("StreamHive Studio".into()), ..Default::default() }),
+                titlebar: Some(TitlebarOptions { title: Some("StreamHive Studio".into()), ..gpui_component::TitleBar::title_bar_options() }),
+                window_decorations: Some(gpui::WindowDecorations::Client),
+                // Con este id el escritorio (GNOME/KDE) asocia la ventana con `streamhive.desktop` y su icono.
+                app_id: Some("streamhive-studio".into()),
                 ..Default::default()
             },
             |window, cx| {
+                theme::follow_system(window, cx);
                 let view = cx.new(|cx| {
                     let mut studio = Studio::new(window, cx);
                     match remote {

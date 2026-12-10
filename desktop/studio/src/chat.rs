@@ -178,7 +178,7 @@ impl Studio {
                     line = line.child(match part.href {
                         Some(href) => div()
                             .id(SharedString::from(format!("lnk-{}-{i}", m.id)))
-                            .text_color(rgb(0x2b6cb0))
+                            .text_color(rgb(0x5b9bd5))
                             .underline()
                             .cursor_pointer()
                             .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&href)))
@@ -239,7 +239,7 @@ impl Studio {
                     .flex_1()
                     .min_h_0()
                     .border_1()
-                    .border_color(rgb(0xd7dde4))
+                    .border_color(rgba(0x88888866))
                     .rounded_md()
                     .p_3()
                     .child(if self.chat.messages.is_empty() { v_flex().child(div().opacity(0.6).child("Aún no hay mensajes.")) } else { list }),

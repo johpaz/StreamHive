@@ -977,7 +977,7 @@ mod tests {
         ff(&["-f", "lavfi", "-i", "color=c=0x00c000:s=400x400", "-frames:v", "1", pic.to_str().unwrap()]);
         ff(&["-f", "lavfi", "-i", "sine=frequency=880:duration=8", song.to_str().unwrap()]);
 
-        let o = crate::launcher::Options { bin: std::env::var("STREAMHIVE_BIN").expect("STREAMHIVE_BIN").into(), data: dir.join("data"), recordings: dir.join("rec"), livekit: None };
+        let o = crate::launcher::Options { bin: std::env::var("STREAMHIVE_BIN").expect("STREAMHIVE_BIN").into(), data: dir.join("data"), recordings: dir.join("rec"), livekit: None , lan: false };
         let backend = crate::launcher::start(o).await.expect("arranque");
         let c = Client::new(&backend.base).unwrap();
         c.desktop_enter(&backend.token).await.unwrap();
@@ -1076,7 +1076,7 @@ mod tests {
         let mut rx = [receive(19351, &land_out), receive(19352, &port_out)];
         tokio::time::sleep(Duration::from_secs(1)).await;
 
-        let o = crate::launcher::Options { bin: std::env::var("STREAMHIVE_BIN").expect("STREAMHIVE_BIN").into(), data: dir.join("data"), recordings: dir.join("rec"), livekit: None };
+        let o = crate::launcher::Options { bin: std::env::var("STREAMHIVE_BIN").expect("STREAMHIVE_BIN").into(), data: dir.join("data"), recordings: dir.join("rec"), livekit: None , lan: false };
         let backend = crate::launcher::start(o).await.expect("arranque");
         let c = Client::new(&backend.base).unwrap();
         c.desktop_enter(&backend.token).await.unwrap();

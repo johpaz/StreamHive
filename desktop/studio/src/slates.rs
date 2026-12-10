@@ -151,7 +151,7 @@ impl Studio {
             .bg(rgb(bg))
             .rounded_md()
             .border_1()
-            .border_color(rgb(0x3a4654))
+            .border_color(rgba(0x88888888))
             .items_center()
             .justify_center()
             .gap_2()
@@ -186,39 +186,26 @@ impl Studio {
         };
         let f = &self.slate_form;
         let volume = (d.music_volume * 100.0).round() as i32;
-        v_flex()
-            .gap_4()
-            .w_full()
-            .max_w(px(860.))
-            .child(div().text_xl().font_semibold().child("Pantallas de inicio, pausa y fin"))
-            .child(tabs)
-            .child(
-                h_flex()
-                    .gap_6()
-                    .flex_wrap()
-                    .items_start()
-                    .child(v_flex().gap_1().child(self.slate_preview(cx)).child(div().text_xs().opacity(0.6).child("Vista previa aproximada: el fondo generado (colmena, aurora…) se pinta al emitir")))
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .w(px(340.))
-                            .child(Input::new(&f.title))
-                            .child(Input::new(&f.subtitle))
-                            .child(Input::new(&f.brand))
-                            .child(Input::new(&f.timer))
-                            .child(Input::new(&f.timer_label))
-                            .child(Input::new(&f.done))
-                            .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&f.accent))).child(div().flex_1().child(Input::new(&f.background)))),
-                    ),
-            )
-            .child(div().font_semibold().child("Diseño del fondo"))
+        let t = crate::theme::Tokens::get(cx);
+        let texts = v_flex()
+            .gap_2()
+            .child(Input::new(&f.title))
+            .child(Input::new(&f.subtitle))
+            .child(Input::new(&f.brand))
+            .child(Input::new(&f.timer))
+            .child(Input::new(&f.timer_label))
+            .child(Input::new(&f.done))
+            .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&f.accent))).child(div().flex_1().child(Input::new(&f.background))));
+        let look = v_flex()
+            .gap_2()
+            .child(crate::ui::heading(&t, "Diseño del fondo"))
             .child(styles)
-            .child(div().font_semibold().child("Imagen de fondo"))
+            .child(crate::ui::heading(&t, "Imagen de fondo"))
             .child(self.asset_picker("bg", "image", d.background_asset.clone(), cx, |d, v| d.background_asset = v))
-            .child(div().font_semibold().child("Logo propio de la pantalla"))
+            .child(crate::ui::heading(&t, "Logo propio de la pantalla"))
             .child(self.asset_picker("logo", "image", d.logo_asset.clone(), cx, |d, v| d.logo_asset = v))
             .child(logo_pos)
-            .child(div().font_semibold().child("Música"))
+            .child(crate::ui::heading(&t, "Música"))
             .child(self.asset_picker("music", "audio", d.music_asset.clone(), cx, |d, v| d.music_asset = v))
             .child(
                 h_flex()
@@ -230,7 +217,18 @@ impl Studio {
             )
             .child(toggle("t-logo", "Mostrar el logo del programa", d.show_logo, |d, v| d.show_logo = v, cx))
             .child(toggle("t-auto", "Al terminar el temporizador, continuar solo (el fin cierra la sesión)", d.auto_on_timer_end, |d, v| d.auto_on_timer_end = v, cx))
-            .child(toggle("t-golive", "Mostrar al iniciar el directo", d.show_on_go_live, |d, v| d.show_on_go_live = v, cx))
-            .child(h_flex().gap_2().child(Button::new("slate-save").primary().label("Guardar pantalla").disabled(self.busy).on_click(cx.listener(|t, _, _, cx| t.save_slate(cx)))))
+            .child(toggle("t-golive", "Mostrar al iniciar el directo", d.show_on_go_live, |d, v| d.show_on_go_live = v, cx));
+        v_flex()
+            .gap_4()
+            .w_full()
+            .child(h_flex().gap_4().items_center().child(div().text_xl().font_semibold().child("Pantallas de inicio, pausa y fin")).child(tabs).child(div().flex_1()).child(Button::new("slate-save").primary().label("Guardar pantalla").disabled(self.busy).on_click(cx.listener(|t, _, _, cx| t.save_slate(cx)))))
+            .child(
+                h_flex()
+                    .gap_4()
+                    .items_start()
+                    .child(crate::ui::panel(&t, "Textos", div(), texts).w(px(320.)).flex_none())
+                    .child(crate::ui::panel(&t, "Vista previa", div(), v_flex().gap_1().child(self.slate_preview(cx)).child(div().text_xs().text_color(t.muted).child("Aproximada: el fondo generado (colmena, aurora…) se pinta al emitir"))).flex_none())
+                    .child(crate::ui::panel(&t, "Apariencia", div(), look).flex_1().min_w(px(280.))),
+            )
     }
 }

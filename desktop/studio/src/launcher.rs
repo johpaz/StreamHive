@@ -131,6 +131,8 @@ pub struct Backend {
     pub token: String,
     /// Puerto de señalización de LiveKit, si se pudo lanzar (sin él no hay medios en vivo).
     pub livekit_port: Option<u16>,
+    /// Dirección HTTPS para invitados de la red local, si ese modo está activo.
+    pub lan_origin: Option<String>,
     _child: Child,
     _livekit: Option<Child>,
 }
@@ -141,10 +143,12 @@ pub struct Options {
     pub recordings: PathBuf,
     /// Binario de `livekit-server`; sin él el backend arranca pero no hay audio ni video.
     pub livekit: Option<PathBuf>,
+    /// Invitados desde la red local (HTTPS con certificado propio).
+    pub lan: bool,
 }
 impl Default for Options {
     fn default() -> Self {
-        Self { bin: backend_bin(), data: data_dir(), recordings: recordings_dir(), livekit: livekit_bin() }
+        Self { bin: backend_bin(), data: data_dir(), recordings: recordings_dir(), livekit: livekit_bin(), lan: lan_enabled() }
     }
 }
 
@@ -193,6 +197,38 @@ pub fn die_with_parent(command: &mut Command, signal: i32) {
     let _ = (command, signal);
 }
 
+/// Puerto HTTPS de la red local.
+pub const LAN_TLS_PORT: u16 = 8443;
+
+fn lan_pref_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("streamhive-studio").join("lan"))
+}
+/// ¿Se eligió abrir la app a invitados de la red local? (`STREAMHIVE_LAN=1` lo fuerza.)
+pub fn lan_enabled() -> bool {
+    std::env::var("STREAMHIVE_LAN").is_ok_and(|v| v == "1") || lan_pref_path().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|s| s.trim() == "1")
+}
+pub fn set_lan_enabled(on: bool) -> std::io::Result<()> {
+    let Some(p) = lan_pref_path() else { return Ok(()) };
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(p, if on { "1" } else { "0" })
+}
+/// IPv4 de este equipo en la red local (sin enviar nada: solo consulta la ruta de salida).
+pub fn lan_ip() -> Option<std::net::Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:9").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+        _ => None,
+    }
+}
+/// Dirección que verán los invitados (`https://IP:8443`) si el modo está activo y hay red.
+pub fn lan_origin(on: bool, ip: Option<std::net::Ipv4Addr>) -> Option<String> {
+    on.then_some(ip?).map(|ip| format!("https://{ip}:{LAN_TLS_PORT}"))
+}
+
 fn free_port() -> std::io::Result<u16> {
     Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
@@ -221,13 +257,16 @@ pub async fn start(o: Options) -> Result<Backend, String> {
     };
     let base = format!("http://localhost:{port}");
     let token = hex(32);
+    let ip = lan_ip();
+    let lan = lan_origin(o.lan, ip);
     // LiveKit primero: el backend le habla por HTTP en cuanto arranca.
     let (livekit, livekit_port) = match (&o.livekit, media_port()) {
         (Some(bin), Some(p)) if bin.is_file() => {
             let config = o.data.join("livekit.yaml");
             std::fs::write(&config, format!("port: {p}\nbind_addresses:\n  - 127.0.0.1\nrtc:\n  tcp_port: {}\n  udp_port: {}\n  use_external_ip: false\nkeys:\n  {}: {}\n", p + 1, p + 2, sec.livekit_key, sec.livekit_secret)).map_err(|e| format!("No se pudo escribir la configuración de LiveKit: {e}"))?;
             let mut lk = Command::new(bin);
-            lk.arg("--config").arg(&config).args(["--node-ip", "127.0.0.1"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+            let node_ip = lan.as_ref().and(lan_ip()).map(|i| i.to_string()).unwrap_or_else(|| "127.0.0.1".into());
+            lk.arg("--config").arg(&config).args(["--node-ip", &node_ip]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
             // LiveKit no guarda estado y espera a vaciar sus salas con SIGTERM: se le mata directamente.
             die_with_parent(&mut lk, 9 /* SIGKILL */);
             let child = lk.spawn().map_err(|e| format!("No se pudo lanzar LiveKit ({}): {e}", bin.display()))?;
@@ -257,6 +296,10 @@ pub async fn start(o: Options) -> Result<Backend, String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
+    if let (Some(origin), Some(ip)) = (&lan, ip) {
+        // Sin HTTPS los navegadores no dan cámara ni micrófono fuera de localhost.
+        command.env("TLS_PORT", LAN_TLS_PORT.to_string()).env("TLS_NAMES", format!("{ip},localhost,127.0.0.1")).env("EXTRA_ORIGINS", origin).env("INVITE_ORIGIN", origin);
+    }
     if let Some(web) = web_dir() {
         command.env("STATIC_DIR", web);
     }
@@ -269,7 +312,7 @@ pub async fn start(o: Options) -> Result<Backend, String> {
             return Err(format!("El backend terminó al arrancar ({status})"));
         }
         if healthy(port).await {
-            return Ok(Backend { base, token, livekit_port, _child: child, _livekit: livekit });
+            return Ok(Backend { base, token, livekit_port, lan_origin: lan, _child: child, _livekit: livekit });
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -331,7 +374,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_backend_binary_is_a_clear_error() {
-        let o = Options { bin: "/no/existe/streamhive".into(), data: temp("missing"), recordings: temp("missing-rec"), livekit: None };
+        let o = Options { bin: "/no/existe/streamhive".into(), data: temp("missing"), recordings: temp("missing-rec"), livekit: None , lan: false };
         let e = start(o).await.err().expect("debe fallar");
         assert!(e.contains("No se pudo lanzar el backend"), "{e}");
     }
@@ -339,7 +382,7 @@ mod tests {
     #[tokio::test]
     async fn a_backend_that_dies_at_startup_is_reported_not_waited_for() {
         // `false` termina al instante con código 1: no hay que esperar los 20 s.
-        let o = Options { bin: "false".into(), data: temp("dies"), recordings: temp("dies-rec"), livekit: None };
+        let o = Options { bin: "false".into(), data: temp("dies"), recordings: temp("dies-rec"), livekit: None , lan: false };
         let t = std::time::Instant::now();
         let e = start(o).await.err().expect("debe fallar");
         assert!(e.contains("terminó al arrancar"), "{e}");
@@ -350,7 +393,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "necesita STREAMHIVE_BIN"]
     async fn the_real_backend_starts_and_accepts_its_token() {
-        let o = Options { bin: std::env::var("STREAMHIVE_BIN").expect("STREAMHIVE_BIN").into(), data: temp("real"), recordings: temp("real-rec"), livekit: livekit_bin() };
+        let o = Options { bin: std::env::var("STREAMHIVE_BIN").expect("STREAMHIVE_BIN").into(), data: temp("real"), recordings: temp("real-rec"), livekit: livekit_bin() , lan: false };
         let (data, rec) = (o.data.clone(), o.recordings.clone());
         let b = start(o).await.expect("arranque");
         let c = streamhive_client::Client::new(&b.base).unwrap();
@@ -395,5 +438,17 @@ mod tests {
         assert!(gone, "el backend debe cerrarse con la app");
         let _ = std::fs::remove_dir_all(data);
         let _ = std::fs::remove_dir_all(rec);
+    }
+}
+
+#[cfg(test)]
+mod lan_tests {
+    use super::*;
+    #[test]
+    fn lan_origin_needs_the_mode_on_and_a_network() {
+        let ip: std::net::Ipv4Addr = "192.168.1.20".parse().unwrap();
+        assert_eq!(lan_origin(true, Some(ip)).as_deref(), Some("https://192.168.1.20:8443"));
+        assert_eq!(lan_origin(false, Some(ip)), None);
+        assert_eq!(lan_origin(true, None), None);
     }
 }

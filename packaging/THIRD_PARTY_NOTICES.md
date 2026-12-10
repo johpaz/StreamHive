@@ -43,3 +43,6 @@ StreamHive incluye y ejecuta, como **procesos independientes**, los siguientes p
   OpenAI cede al usuario sus derechos sobre el *output* en la medida que permita la ley y permite su uso comercial, sujeto a su política de contenidos; esto **no está
   verificado en los documentos oficiales**, así que conviene confirmarlo en https://openai.com/policies antes de redistribuir las imágenes de forma comercial.
 - Las imágenes que cada productor sube a su estudio (fondos, logo, vídeos) son suyas y no forman parte de este proyecto.
+
+## Logos de plataformas
+Simple Icons (CC0 1.0), https://simpleicons.org. Las marcas pertenecen a sus propietarios y se usan solo para identificar el destino.
