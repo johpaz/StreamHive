@@ -1,4 +1,4 @@
-//! Diagnóstico opcional: con `STREAMHIVE_TRACE=1` escribe en `/tmp/streamhive-trace.log` los clics que llegan
+//! Diagnóstico ligero (activo por defecto; `STREAMHIVE_TRACE=0` lo apaga): escribe en `/tmp/streamhive-trace.log` los clics que llegan
 //! a la ventana, lo que tardan las acciones lentas y los bloqueos del hilo de la interfaz.
 use std::io::Write;
 use std::sync::OnceLock;
@@ -8,7 +8,14 @@ static START: OnceLock<Instant> = OnceLock::new();
 
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("STREAMHIVE_TRACE").is_some())
+    *ON.get_or_init(|| {
+        let on = std::env::var("STREAMHIVE_TRACE").map(|v| v != "0").unwrap_or(true);
+        if on {
+            // Cada arranque empieza un registro nuevo.
+            let _ = std::fs::write("/tmp/streamhive-trace.log", "");
+        }
+        on
+    })
 }
 
 pub fn log(msg: impl AsRef<str>) {

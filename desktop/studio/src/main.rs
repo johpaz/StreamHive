@@ -1030,3 +1030,38 @@ fn main() {
         cx.activate(true);
     });
 }
+
+#[cfg(test)]
+mod ui_tests {
+    use super::{theme, Program, Screen, Snapshot, Studio};
+    use gpui::{TestAppContext, VisualTestContext};
+
+    fn snapshot() -> Snapshot {
+        let program = serde_json::to_value(Program::default()).unwrap();
+        serde_json::from_value(serde_json::json!({"program": program, "server_time_ms": 0, "participants": []})).expect("snapshot de prueba")
+    }
+
+    /// Un clic real sobre el botón «Modo estudio» tiene que activar el modo estudio.
+    #[gpui::test]
+    fn clicking_the_studio_mode_button_toggles_studio_mode(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let window = cx.add_window(|window, cx| {
+            theme::follow_system(window, cx);
+            let mut s = Studio::new(window, cx);
+            s.screen = Screen::Main;
+            s.snapshot = Some(snapshot());
+            s
+        });
+        let view = window.root(cx).unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let bounds = vcx.debug_bounds("studio-mode-probe");
+        assert!(bounds.is_some(), "el botón no está en pantalla");
+        let center = bounds.unwrap().center();
+        assert!(!view.read_with(&vcx, |s, _| s.studio_mode));
+        vcx.simulate_click(center, gpui::Modifiers::none());
+        assert!(view.read_with(&vcx, |s, _| s.studio_mode), "el clic no activó el modo estudio");
+    }
+}

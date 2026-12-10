@@ -359,10 +359,20 @@ impl Studio {
             .gap_3()
             .child(dests_section)
             .child(h_flex().gap_2().child(live_btn).children(session.is_none().then(|| Button::new("go-rec").outline().icon(Icon::new(Ic::Rec)).label("Grabar").disabled(self.busy).on_click(cx.listener(|t, _, _, cx| t.broadcast(Broadcast::Record, cx))))))
-            .child(h_flex().gap_2().items_center().child(studio_toggle))
+            .child(h_flex().gap_2().items_center().child(Self::probe("studio-mode-probe", studio_toggle)))
             .child(devices)
             .child(v_flex().gap_1().child(crate::ui::heading(t, "Pantallas")).child(slates));
         panel(t, "Controles", div(), div().id("controls-scroll").size_full().overflow_y_scroll().child(body))
+    }
+
+    /// Solo para pruebas: marca el botón para localizarlo en la ventana de prueba.
+    #[cfg(test)]
+    fn probe(name: &'static str, b: Button) -> Div {
+        div().debug_selector(|| name.into()).child(b)
+    }
+    #[cfg(not(test))]
+    fn probe(_: &'static str, b: Button) -> Div {
+        div().child(b)
     }
 
     pub fn studio_view(&self, cx: &mut Context<Self>) -> Div {
